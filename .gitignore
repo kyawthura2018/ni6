@@ -16,6 +16,8 @@ uploads/
 chromadb/
 poetry.lock
 .vscode/
+.claude/
+.agent/
 
 # Deploy runtime files (should not be tracked)
 deploy/logs/
@@ -23,6 +25,7 @@ deploy/pids.txt
 
 # Test data
 scripts/test_data/
+scripts/test_reports/
 
 # Cache folders
 cache/
@@ -48,3 +51,6 @@ wheels/
 # Large database dumps
 schema/*.sql
 !schema/schema.sql
+
+# Ignore .cache files
+.cache/

@@ -148,6 +148,106 @@ class SequentialBankStatementService(DocumentProcessorBase):
         """
         return True
 
+    def _apply_pdf_text_layer_fallback(
+        self,
+        file_bytes: bytes,
+        extracted_data: Dict[str, Any],
+        confidence_data: Dict[str, Any]
+    ) -> None:
+        """
+        Recover fields the vision model missed using the PDF's embedded text layer.
+
+        Vision models can miss small text (e.g. account numbers) on dense layouts.
+        Text-based PDFs carry the exact values, so a targeted parse of the text
+        layer recovers them without another LLM call. No-op for scanned PDFs
+        (no text layer) and fields already extracted.
+        """
+        field = "account_number"
+        # Extraction output is standardized (plain string values), but accept the
+        # nested {"value": ...} format too in case this ever moves pre-standardization.
+        existing = extracted_data.get(field)
+        if existing:
+            return  # Already extracted by the vision model
+
+        try:
+            import fitz
+
+            doc = fitz.open(stream=file_bytes, filetype="pdf")
+            text = "\n".join(page.get_text() for page in doc)
+            doc.close()
+
+            if not text.strip():
+                self.logger.info("PDF text-layer fallback: no text layer (scanned document)")
+                return
+
+            account_number = self._extract_account_number_from_text(text)
+            if not account_number:
+                self.logger.info("PDF text-layer fallback: no account number found in text layer")
+                return
+
+            # Standardized pipeline format stores plain string values
+            extracted_data[field] = account_number
+            confidence_data[field] = 0.95
+
+            self.logger.info(
+                f"PDF text-layer fallback recovered {field} (method: pdf_text_layer)"
+            )
+
+        except Exception as e:
+            self.logger.warning(f"PDF text-layer fallback failed: {e}")
+
+    @staticmethod
+    def _extract_account_number_from_text(text: str) -> Optional[str]:
+        """
+        Extract an account number from raw PDF text, label-anchored only.
+
+        Unlabeled digit runs are deliberately NOT accepted: statement pages
+        carry many plausible-length numbers (bank TRNs, GST/company reg
+        numbers, statement serials) that would be recovered as a false
+        account number. The value must follow an explicit label
+        (e.g. 'Account No.' / 'A/C No.') either on the same line or within
+        the next two non-empty lines (table layouts often split the label
+        cell from the value cell).
+        """
+        label_re = re.compile(
+            r'(?:account\s*(?:no|number)|acct\s*(?:no|number)|a/?c\s*(?:no|number))\s*[:.\-]?',
+            re.IGNORECASE,
+        )
+        value_re = re.compile(r'\b[0-9][0-9\s\-]{5,22}[0-9]\b')
+
+        def clean(value: str) -> Optional[str]:
+            candidate = re.sub(r'[\s\-]', '', value)
+            return candidate if 7 <= len(candidate) <= 20 else None
+
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            label_match = label_re.search(line)
+            if not label_match:
+                continue
+
+            # Value on the same line after the label
+            value_match = value_re.search(line[label_match.end():])
+            if value_match:
+                candidate = clean(value_match.group(0))
+                if candidate:
+                    return candidate
+
+            # Value on one of the next two non-empty lines
+            found = 0
+            for j in range(i + 1, len(lines)):
+                if not lines[j].strip():
+                    continue
+                found += 1
+                value_match = value_re.search(lines[j])
+                if value_match:
+                    candidate = clean(value_match.group(0))
+                    if candidate:
+                        return candidate
+                if found >= 2:
+                    break
+
+        return None
+
     async def extract_fields_from_ocr(
         self, text_blocks: list, raw_text: str, image_bytes: bytes, is_pdf: bool
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -1260,6 +1360,12 @@ class SequentialBankStatementService(DocumentProcessorBase):
             # Log extraction method used
             extraction_method = extracted_data.get('extraction_method', 'unknown')
             self.logger.info(f"Extraction method: {extraction_method}")
+
+            # Step 2b: PDF text-layer fallback for fields the vision model missed
+            # (e.g. small account numbers on dense layouts). Text-based PDFs carry
+            # the exact values, so recover them without another LLM call.
+            if is_pdf:
+                self._apply_pdf_text_layer_fallback(file_bytes, extracted_data, confidence_data)
 
             result['extracted_data'] = extracted_data
             result['confidence_data'] = confidence_data

@@ -196,7 +196,10 @@ class FilenameHintParser:
 class FileDiscovery:
     """Discover files in user folders."""
 
-    FILE_PATTERNS = ['*.[Jj][Pp][Gg]', '*.[Jj][Pp][Ee][Gg]', '*.[Pp][Nn][Gg]', '*.[Pp][Dd][Ff]']
+    FILE_PATTERNS = [
+        '*.[Jj][Pp][Gg]', '*.[Jj][Pp][Ee][Gg]', '*.[Pp][Nn][Gg]', '*.[Pp][Dd][Ff]',
+        '*.[Bb][Mm][Pp]', '*.[Tt][Ii][Ff][Ff]', '*.[Tt][Ii][Ff]', '*.[Ww][Ee][Bb][Pp]',
+    ]
 
     @classmethod
     def scan_user_folder(cls, folder: Path) -> Dict[str, List[Path]]:
@@ -255,7 +258,8 @@ class PassportTester:
         passport_path: Path,
         user_identity_id: Optional[str] = None,
         skip_face_matching: bool = True,
-        verbose: bool = True
+        verbose: bool = True,
+        selfie_path: Optional[Path] = None
     ) -> DocumentResult:
         """
         Test a single passport through the strict pipeline.
@@ -265,6 +269,8 @@ class PassportTester:
             user_identity_id: Optional user identity ID (for face matching)
             skip_face_matching: Whether to skip face matching
             verbose: Print detailed output
+            selfie_path: Optional selfie to register under the test user so
+                the pipeline's face-matching step can find an embedding
 
         Returns:
             DocumentResult with extraction results
@@ -320,6 +326,38 @@ class PassportTester:
                 "user_identity_id": user_identity_id,
                 "client_public_key": pub_key_hex
             }
+
+            # Register the selfie under the test user so the pipeline's
+            # face-matching step finds a stored embedding for this identity
+            if selfie_path is not None and not skip_face_matching:
+                try:
+                    from app.services.face_extraction_service import FaceExtractionService
+                    from app.repositories.face_biometrics_repository import FaceBiometricsRepository
+
+                    with open(selfie_path, 'rb') as f:
+                        selfie_bytes = f.read()
+
+                    selfie_result = await FaceExtractionService().extract_face_embedding(
+                        image_bytes=selfie_bytes,
+                        public_key=None,
+                        user_identity_id=user_identity_id,
+                        document_type="selfie"
+                    )
+                    selfie_embedding = selfie_result.get('face_embedding') if selfie_result else None
+                    if selfie_embedding:
+                        FaceBiometricsRepository().create_face_biometric(
+                            user_identity_id=user_identity_id,
+                            face_embedding=selfie_embedding,
+                            model_name='deepface_facenet512'
+                        )
+                        if verbose:
+                            print(f"Selfie embedding registered for test user (from {selfie_path.name})")
+                    elif verbose:
+                        print("Warning: selfie embedding extraction failed - face matching will fail")
+                except Exception as e:
+                    self.logger.warning(f"Selfie registration for face matching failed: {e}")
+                    if verbose:
+                        print(f"Warning: selfie registration failed: {e}")
 
             # Load passport image
             with open(passport_path, 'rb') as f:
@@ -996,6 +1034,7 @@ class VerificationOrchestrator:
 
                 result = await self.passport_tester.test_passport(
                     passport_path,
+                    selfie_path=selfie_path if has_selfie else None,
                     skip_face_matching=skip_face_matching or not has_selfie,
                     verbose=verbose
                 )

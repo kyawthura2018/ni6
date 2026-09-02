@@ -20,18 +20,20 @@ class WorldCheckSettings(BaseSettings):
     )
 
     # HMAC Credentials
+    # Optional: screening is skipped gracefully when credentials are missing
+    # (see SequentialPassportService._is_worldcheck_available)
     api_key: str = Field(
-        ...,
+        "",
         description="API key for HMAC authentication"
     )
     api_secret: str = Field(
-        ...,
+        "",
         description="API secret for HMAC signature"
     )
 
     # Screening Configuration
     group_id: str = Field(
-        ...,
+        "",
         description="Group ID for screening requests"
     )
     timeout: int = Field(

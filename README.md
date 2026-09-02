@@ -307,6 +307,8 @@ Shamir Secret Sharing (2-of-3 threshold):
 
 For complete API documentation, see [`docs/API.md`](docs/API.md)
 
+For running the document-verification test suite and generating per-user result reports, see [`docs/TESTING_GUIDE.md`](docs/TESTING_GUIDE.md)
+
 ### Core Endpoints
 
 | Endpoint | Purpose | Auth |

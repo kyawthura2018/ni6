@@ -2,6 +2,7 @@ import logging
 import threading
 import json
 import sys
+import traceback
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from collections import deque
@@ -58,29 +59,36 @@ class Logger:
             }
             self._memory_logs.append(log_entry)
 
-    def debug(self, message: str, context: Optional[Dict[str, Any]] = None):
-        formatted_msg = self._format_message(message, context)
+    def _format_exc_info(self, exc_info: bool) -> str:
+        """Append the active exception's traceback, mirroring stdlib exc_info=True."""
+        if exc_info:
+            tb = traceback.format_exc()
+            if tb.strip() != "NoneType: None":
+                return f"\n{tb}"
+        return ""
+
+    def debug(self, message: str, context: Optional[Dict[str, Any]] = None, exc_info: bool = False):
+        formatted_msg = self._format_message(message, context) + self._format_exc_info(exc_info)
         self.logger.debug(formatted_msg)
         self._add_to_memory("DEBUG", message, context)
 
-    def info(self, message: str, context: Optional[Dict[str, Any]] = None):
-        formatted_msg = self._format_message(message, context)
+    def info(self, message: str, context: Optional[Dict[str, Any]] = None, exc_info: bool = False):
+        formatted_msg = self._format_message(message, context) + self._format_exc_info(exc_info)
         self.logger.info(formatted_msg)
         self._add_to_memory("INFO", message, context)
 
-    def warning(self, message: str, context: Optional[Dict[str, Any]] = None):
-        formatted_msg = self._format_message(message, context)
+    def warning(self, message: str, context: Optional[Dict[str, Any]] = None, exc_info: bool = False):
+        formatted_msg = self._format_message(message, context) + self._format_exc_info(exc_info)
         self.logger.warning(formatted_msg)
         self._add_to_memory("WARNING", message, context)
 
-    def error(self, message: str, context: Optional[Dict[str, Any]] = None):
-        formatted_msg = self._format_message(message, context)
+    def error(self, message: str, context: Optional[Dict[str, Any]] = None, exc_info: bool = False):
+        formatted_msg = self._format_message(message, context) + self._format_exc_info(exc_info)
         self.logger.error(formatted_msg)
         self._add_to_memory("ERROR", message, context)
 
-    def critical(self, message: str, context: Optional[Dict[str, Any]] = None):
-
-        formatted_msg = self._format_message(message, context)
+    def critical(self, message: str, context: Optional[Dict[str, Any]] = None, exc_info: bool = False):
+        formatted_msg = self._format_message(message, context) + self._format_exc_info(exc_info)
         self.logger.critical(formatted_msg)
         self._add_to_memory("CRITICAL", message, context)
 
