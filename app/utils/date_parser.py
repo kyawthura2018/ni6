@@ -66,7 +66,7 @@ def parse_date_to_mariadb(date_input: Optional[Union[str, date, datetime]]) -> O
         if match:
             end_date_str = match.group(2)  # Get the second date (end date)
             # Try parsing with common formats
-            for fmt in ["%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%Y/%m/%d"]:
+            for fmt in ["%d-%m-%Y", "%d/%m/%Y", "%d-%m-%y", "%d/%m/%y", "%Y-%m-%d", "%Y/%m/%d"]:
                 try:
                     return datetime.strptime(end_date_str, fmt).date()
                 except ValueError:
@@ -102,6 +102,8 @@ def parse_date_to_mariadb(date_input: Optional[Union[str, date, datetime]]) -> O
         "%d-%m-%Y",    # 15-01-1990
         "%Y/%m/%d",    # 1990/01/15
         "%d/%m/%Y",    # 15/01/1990
+        "%d-%m-%y",    # 15-01-26
+        "%d/%m/%y",    # 15/01/26
         "%Y%m%d",      # 19900115
         "%d%m%Y",      # 15011990
         "%m/%d/%Y",    # 01/15/1990 (US format)
@@ -114,10 +116,12 @@ def parse_date_to_mariadb(date_input: Optional[Union[str, date, datetime]]) -> O
         except ValueError:
             continue
 
-    # Last resort: use dateutil parser (handles many formats)
+    # Last resort: use dateutil parser (handles many formats), but require an explicit year and day
     try:
-        # Use dayfirst=True for DD/MM/YYYY preference (non-US format)
-        return dateutil_parser.parse(date_str, dayfirst=True).date()
+        d1 = dateutil_parser.parse(date_str, dayfirst=True, default=datetime(1900, 1, 1)).date()
+        d2 = dateutil_parser.parse(date_str, dayfirst=True, default=datetime(2099, 12, 28)).date()
+        if d1 == d2:
+            return d1
     except Exception:
         pass
 

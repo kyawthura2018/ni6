@@ -187,6 +187,34 @@ Thumbs.db
 !app/photoholmes/weights/**/*
 !app/models/**/*
 
+# Deprecated / unused model weights (excluded after ! overrides above)
+app/models/gliner2/
+app/models/insightface/
+app/photoholmes/weights/catnet/
+app/photoholmes/weights/exif_as_language/wrapper_75_new.pth
+app/deepface/.deepface/weights/VGGFace2_DeepFace_weights_val-0.9034.h5
+app/deepface/.deepface/weights/VGGFace2_DeepFace_weights_val-0.9034.h5.zip
+app/deepface/.deepface/weights/arcface_weights.h5
+app/deepface/.deepface/weights/facenet_weights.h5
+app/deepface/.deepface/weights/face_recognition_sface_2021dec.onnx
+app/deepface/.deepface/weights/GhostFaceNet_W1.3_S1_ArcFace.h5
+app/deepface/.deepface/weights/dlib_face_recognition_resnet_model_v1.dat
+app/deepface/.deepface/weights/dlib_face_recognition_resnet_model_v1.dat.bz2
+app/deepface/.deepface/weights/openface_weights.h5
+app/deepface/.deepface/weights/deepid_keras_weights.h5
+
+# Non-runtime directories
+scripts/
+deploy/
+schema/
+app/tests/
+app/deepface/tests/
+app/deepface/icon/
+app/deepface/benchmarks/
+app/deepface/experiments/
+app/deepface/docker/
+app/deepface/scripts/
+
 # Model weights locations:
 # - app/deepface/.deepface/weights/ - DeepFace face detection models
 # - app/models/nltk/ - NLTK data

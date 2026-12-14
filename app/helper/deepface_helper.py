@@ -509,9 +509,10 @@ class DeepfaceHelper(FaceRecognitionBase):
         # Use cosine similarity as confidence (0 = identical, 1 = completely different)
         # This matches the approach in verify_faces_with_models() at line 941
         match_confidence = max(0.0, 1.0 - distance)
+        clamped_distance = min(1.0, max(0.0, float(distance)))
 
         return FaceMatchResult(
-            distance_score=round(distance, 4),
+            distance_score=round(clamped_distance, 4),
             match_confidence=round(match_confidence, 3),
             is_match=is_match,
             threshold_used=threshold,

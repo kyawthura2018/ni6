@@ -7,7 +7,7 @@ FROM rocm/tensorflow:rocm6.3.3-py3.12-tf2.17-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=off \
+    PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=on \
     PIP_DEFAULT_TIMEOUT=300 \
     PIP_RETRIES=5 \
@@ -37,8 +37,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install poetry (use --break-system-packages as this is Ubuntu 24.04 base)
-RUN pip install --upgrade pip setuptools wheel --break-system-packages && \
-    pip install poetry --break-system-packages
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel --break-system-packages && \
+    pip install --no-cache-dir poetry --break-system-packages
 
 # Set working directory
 WORKDIR /app
@@ -49,25 +49,29 @@ COPY pyproject.toml.rocm poetry.lock* ./
 # Install dependencies with Poetry
 RUN cp pyproject.toml.rocm pyproject.toml && \
     poetry lock && \
-    poetry install --no-root --no-interaction --no-ansi && \
-    rm -rf /tmp/poetry_cache && \
+    poetry install --without dev --no-root --no-interaction --no-ansi && \
+    rm -rf /tmp/poetry_cache /root/.cache && \
     echo "Poetry dependencies installed"
 
 # Copy and install PyTorch from local ROCm wheels
 COPY wheels/rocm/*.whl /tmp/wheels/
-RUN pip3 install /tmp/wheels/pytorch_triton_rocm-*.whl && \
-    pip3 install /tmp/wheels/torch-*.whl && \
-    pip3 install /tmp/wheels/torchvision-*.whl && \
+RUN pip3 install --no-cache-dir /tmp/wheels/pytorch_triton_rocm-*.whl && \
+    pip3 install --no-cache-dir /tmp/wheels/torch-*.whl && \
+    pip3 install --no-cache-dir /tmp/wheels/torchvision-*.whl && \
     rm -rf /tmp/wheels && \
     echo "PyTorch ROCm installed from local wheels"
 
-# Copy pre-downloaded weights (5.1 GB - rarely change)
-COPY app/deepface/.deepface/weights/ /app/app/deepface/.deepface/weights/
+# Copy active pre-downloaded weights only
+COPY app/deepface/.deepface/weights/vgg_face_weights.h5 \
+     app/deepface/.deepface/weights/facenet512_weights.h5 \
+     app/deepface/.deepface/weights/retinaface.h5 \
+     app/deepface/.deepface/weights/2.7_80x80_MiniFASNetV2.pth \
+     app/deepface/.deepface/weights/4_0_0_80x80_MiniFASNetV1SE.pth \
+     /app/app/deepface/.deepface/weights/
 COPY app/photoholmes/weights/ /app/app/photoholmes/weights/
 COPY app/models/spacy/ /app/app/models/spacy/
 COPY app/models/nltk/ /app/app/models/nltk/
 COPY app/models/finbert/ /app/app/models/finbert/
-COPY app/models/gliner2/ /app/app/models/gliner2/
 COPY app/models/mediapipe/ /app/app/models/mediapipe/
 COPY app/models/doctr/ /app/app/models/doctr/
 

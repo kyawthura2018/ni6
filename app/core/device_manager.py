@@ -508,7 +508,7 @@ class DeviceManager:
                 devices.append(device)
                 self.logger.info(f"Detected ROCm device via rocm-smi: {device_name}")
                 return devices
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, FileNotFoundError):
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, FileNotFoundError, PermissionError, OSError):
             self.logger.debug("rocm-smi not available or failed")
 
         # Method 2: Check ROCm environment variables

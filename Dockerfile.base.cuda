@@ -1,59 +1,103 @@
 # Base image for IM-OSINT CUDA builds
-# Contains: system deps, Python 3.11, Poetry, dependencies, PyTorch, weights
+# Contains: system runtime deps, Python 3.11 venv, Poetry deps (PyTorch CUDA 12.4 + TF 2.17), active weights
 # Build: docker build -f Dockerfile.base.cuda -t 10.0.0.14:5000/im-osint-base-cuda:latest .
 # Push: docker push 10.0.0.14:5000/im-osint-base-cuda:latest
 
-FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04
+# ============================================================================
+# Stage 1: Builder (compiles wheels & resolves Poetry deps into /opt/venv)
+# ============================================================================
+FROM nvidia/cuda:12.4.1-base-ubuntu22.04 AS builder
 
-# Environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONFAULTHANDLER=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONHASHSEED=random \
-    PIP_NO_CACHE_DIR=off \
-    PIP_DISABLE_PIP_VERSION_CHECK=on \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_DEFAULT_TIMEOUT=300 \
     PIP_RETRIES=5 \
     POETRY_REQUESTS_TIMEOUT=600 \
-    CUDA_HOME=/usr/local/cuda \
-    PATH=$PATH:/usr/local/cuda/bin \
-    LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/cuda/lib64 \
-    POETRY_VIRTUALENVS_CREATE=false \
-    POETRY_VIRTUALENVS_IN_PROJECT=false \
     POETRY_NO_INTERACTION=1 \
-    POETRY_CACHE_DIR=/tmp/poetry_cache \
-    TF_CPP_MIN_LOG_LEVEL=2 \
-    TF_USE_LEGACY_KERAS=1 \
-    PYTHON="/usr/bin/python3.11" \
-    DOCTR_CACHE_DIR=/app/app/models/doctr \
-    DEEPFACE_HOME=/app/app/deepface
+    POETRY_CACHE_DIR=/tmp/poetry_cache
 
-# Install system dependencies - Python 3.11
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 \
     python3.11-dev \
     python3.11-venv \
     python3.11-distutils \
-    python3-pip \
     build-essential \
     cmake \
     curl \
     git \
-    wget \
-    ffmpeg \
-    libsm6 \
-    libxext6 \
-    libxrender-dev \
-    libglib2.0-0 \
-    libgtk-3-0 \
-    libavcodec-dev \
-    libavformat-dev \
-    libswscale-dev \
-    libgomp1 \
     libhdf5-dev \
     libpng-dev \
     libjpeg-dev \
     libtiff-dev \
+    libavcodec-dev \
+    libavformat-dev \
+    libswscale-dev \
+    libxrender-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create isolated Poetry tool venv and target runtime venv
+RUN python3.11 -m venv /opt/poetry && \
+    /opt/poetry/bin/pip install --no-cache-dir "poetry>=2.0.0,<3.0.0" && \
+    python3.11 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /build
+
+# Copy dependency definitions only
+COPY pyproject.toml.base pyproject.toml.cuda ./
+
+# Install production + gpu dependencies once (PyTorch CUDA 12.4 from PyPI + TF XLA nvcc wheel)
+RUN test "$(/opt/poetry/bin/poetry env info --path)" = "/opt/venv" && \
+    cp pyproject.toml.base pyproject.toml && \
+    cat pyproject.toml.cuda >> pyproject.toml && \
+    /opt/poetry/bin/poetry lock && \
+    /opt/poetry/bin/poetry install --without dev --no-root --no-interaction --no-ansi && \
+    /opt/venv/bin/pip install --no-cache-dir nvidia-cuda-nvcc-cu12==12.4.131 && \
+    /opt/venv/bin/python -c "import torch, numpy; assert torch.version.cuda and torch.version.cuda.startswith('12.4'), torch.version.cuda; assert numpy.__version__.startswith('1.26.'), numpy.__version__" && \
+    rm -rf /tmp/poetry_cache /root/.cache
+
+# ============================================================================
+# Stage 2: Runtime (lean CUDA base + runtime shared libs + /opt/venv + weights)
+# ============================================================================
+FROM nvidia/cuda:12.4.1-base-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONFAULTHANDLER=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONHASHSEED=random \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PYTHON="/opt/venv/bin/python3.11" \
+    CUDA_HOME=/usr/local/cuda \
+    PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH" \
+    XLA_FLAGS="--xla_gpu_cuda_data_dir=/opt/venv/lib/python3.11/site-packages/nvidia/cuda_nvcc" \
+    TF_CPP_MIN_LOG_LEVEL=2 \
+    TF_USE_LEGACY_KERAS=1 \
+    DOCTR_CACHE_DIR=/app/app/models/doctr \
+    DEEPFACE_HOME=/app/app/deepface
+
+# Install runtime system libraries only (no compilers or -dev headers)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-distutils \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    libgomp1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libgtk-3-0 \
+    libhdf5-103-1 \
+    libpng16-16 \
+    libjpeg8 \
+    libtiff5 \
     libegl1 \
     libgl1 \
     libgles2 \
@@ -61,54 +105,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglx0 \
     libopengl0 \
     mesa-utils \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --set python3 /usr/bin/python3.11 \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Python 3.11 as default and install pip/Poetry
-RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 && \
-    update-alternatives --set python3 /usr/bin/python3.11 && \
-    python3.11 -m pip install --upgrade pip setuptools wheel && \
-    python3.11 -m pip install poetry && \
-    python3 --version && \
-    poetry --version
+COPY --from=builder /opt/venv /opt/venv
 
-# Set working directory
+# Register pip-bundled NVIDIA CUDA/cuDNN/cuSPARSELt libs, wire XLA ptxas/libdevice, and verify imports
+RUN find /opt/venv/lib/python3.11/site-packages/nvidia -maxdepth 2 -type d -name "lib" > /etc/ld.so.conf.d/nvidia-venv.conf && \
+    ldconfig && \
+    mkdir -p /usr/local/cuda/bin /usr/local/cuda/nvvm && \
+    ln -sf /opt/venv/lib/python3.11/site-packages/nvidia/cuda_nvcc/bin/ptxas /usr/local/cuda/bin/ptxas && \
+    ln -sf /opt/venv/lib/python3.11/site-packages/nvidia/cuda_nvcc/nvvm/libdevice /usr/local/cuda/nvvm/libdevice && \
+    python3 -c "import numpy, torch, torchvision, tensorflow, cv2, mediapipe, spacy, doctr; print('Runtime verification OK:', torch.__version__, 'CUDA', torch.version.cuda, 'TF', tensorflow.__version__)"
+
 WORKDIR /app
 
-# Copy dependency files only (not full source)
-COPY pyproject.toml.base pyproject.toml.cuda ./
-
-# Install dependencies with Poetry first (will install CPU-only torch from PyPI)
-RUN poetry config virtualenvs.create false && \
-    poetry config virtualenvs.in-project false && \
-    poetry config cache-dir /tmp/poetry_cache && \
-    cp pyproject.toml.base pyproject.toml && \
-    cat pyproject.toml.cuda >> pyproject.toml && \
-    poetry lock && \
-    poetry install --no-root --no-interaction --no-ansi && \
-    rm -rf /tmp/poetry_cache && \
-    echo "Poetry dependencies installed"
-
-# Install cuSPARSELt library required by PyTorch (libcusparseLt.so.0)
-# The library installs to a subdirectory, create symlink to standard location
-RUN apt-get update && \
-    apt-get install -y libcusparselt0-cuda-12 && \
-    ln -sf /usr/lib/x86_64-linux-gnu/libcusparseLt/12/libcusparseLt.so.0 /usr/lib/x86_64-linux-gnu/libcusparseLt.so.0 && \
-    ldconfig && \
-    rm -rf /var/lib/apt/lists/* && \
-    echo "cuSPARSELt installed"
-
-# Force-reinstall PyTorch with CUDA support (overrides CPU version from Poetry)
-RUN pip3 install --upgrade pip && \
-    pip3 install --force-reinstall --no-deps torch torchvision --index-url https://download.pytorch.org/whl/cu124 && \
-    echo "PyTorch CUDA installed successfully"
-
-# Copy pre-downloaded weights (5.1 GB - rarely change)
-COPY app/deepface/.deepface/weights/ /app/app/deepface/.deepface/weights/
+# Copy active pre-downloaded weights only
+COPY app/deepface/.deepface/weights/vgg_face_weights.h5 \
+     app/deepface/.deepface/weights/facenet512_weights.h5 \
+     app/deepface/.deepface/weights/retinaface.h5 \
+     app/deepface/.deepface/weights/2.7_80x80_MiniFASNetV2.pth \
+     app/deepface/.deepface/weights/4_0_0_80x80_MiniFASNetV1SE.pth \
+     /app/app/deepface/.deepface/weights/
 COPY app/photoholmes/weights/ /app/app/photoholmes/weights/
 COPY app/models/spacy/ /app/app/models/spacy/
 COPY app/models/nltk/ /app/app/models/nltk/
 COPY app/models/finbert/ /app/app/models/finbert/
-COPY app/models/gliner2/ /app/app/models/gliner2/
 COPY app/models/mediapipe/ /app/app/models/mediapipe/
 COPY app/models/doctr/ /app/app/models/doctr/
 

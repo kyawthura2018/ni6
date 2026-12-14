@@ -1,3 +1,9 @@
+import os
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+_repo_deepface_home = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deepface")
+if os.path.isdir(os.path.join(_repo_deepface_home, ".deepface")):
+    os.environ.setdefault("DEEPFACE_HOME", _repo_deepface_home)
+
 from app.core import get_db_connection
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware

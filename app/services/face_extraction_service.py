@@ -1,13 +1,19 @@
+import os
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+_repo_deepface_home = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deepface")
+if os.path.isdir(os.path.join(_repo_deepface_home, ".deepface")):
+    os.environ.setdefault("DEEPFACE_HOME", _repo_deepface_home)
+
 import io
 import cv2
 import numpy as np
 import base64
 import asyncio
-import tensorflow as tf
-from PIL import Image
+from PIL import Image, ImageOps
 from typing import Optional, Dict, Any
-# Use forked DeepFace with anti-spoofing return values
+# Use forked DeepFace BEFORE importing tensorflow so TF_USE_LEGACY_KERAS=1 takes effect
 from app.deepface.deepface import DeepFace
+import tensorflow as tf
 from app.helper.deepface_helper import convert_numpy_types
 from app.core.logger import get_logger
 from app.utils.face_detection import FaceDetector
@@ -62,26 +68,27 @@ class FaceExtractionService:
             quality checks are done on the document image in the preprocessing service.
         """
         try:
-            # Load image
+            # Load image and preserve raw copy for un-enhanced selfie quality checks
             image = self._load_image(image_bytes)
+            raw_image = image.copy()
 
-            # Preprocess image for challenging conditions (15-20% accuracy improvement)
-            # Quick quality assessment to determine if preprocessing is needed
+            # Only apply synthetic denoising/CLAHE preprocessing when lighting/contrast is
+            # genuinely degraded; aggressive bilateral denoising on clean high-res photos
+            # smooths away facial micro-features and reduces Facenet512 similarity.
             quality_assessment = self._quick_quality_assessment(image)
             preprocessing_needed = any([
-                quality_assessment.get('sharpness', 1.0) < 0.7,
-                quality_assessment.get('contrast', 1.0) < 0.6,
-                quality_assessment.get('brightness_normalized', 1.0) < 0.8
+                quality_assessment.get('contrast', 1.0) < 0.35,
+                quality_assessment.get('brightness_normalized', 1.0) < 0.45
             ])
 
             if preprocessing_needed:
-                # Apply adaptive preprocessing for challenging conditions
+                # Apply adaptive preprocessing for challenging conditions (detection/embedding only)
                 image, preprocessing_metadata = preprocess_for_face_detection(image, quality_assessment)
                 self.logger.debug(f"Applied adaptive preprocessing: {preprocessing_metadata.get('preprocessing_steps', [])}")
 
             # OPTIMIZATION: Use DeepFace's GPU-accelerated detection + embedding in one step
             # This replaces the separate Haar cascade (CPU) + DeepFace embedding calls
-            face_result = await self._extract_face_with_gpu_detection(image)
+            face_result = await self._extract_face_with_gpu_detection(image, document_type=document_type)
 
             if face_result is None:
                 self.logger.warning(f"No face detected in image for user: {public_key}")
@@ -90,6 +97,21 @@ class FaceExtractionService:
             face_embedding = face_result['embedding']
             cropped_face = face_result['cropped_face']
             detection_confidence = face_result['confidence']
+
+            # Crop the same facial area from raw_image (before brightness/contrast healing)
+            # so overexposed or too-dark selfies are evaluated accurately.
+            # Note: facial_area already includes expand_percentage=15 margin from DeepFace.
+            bx1, by1, bx2, by2 = face_result['facial_area']
+            rx1 = max(0, int(bx1))
+            ry1 = max(0, int(by1))
+            rx2 = min(raw_image.shape[1], int(bx2))
+            ry2 = min(raw_image.shape[0], int(by2))
+            # Use inner tight face region (excluding outer background curtain margin) for selfie quality
+            rw, rh = max(1, rx2 - rx1), max(1, ry2 - ry1)
+            inset_x, inset_y = int(rw * 0.04), int(rh * 0.04)
+            raw_cropped_face = raw_image[ry1 + inset_y:ry2 - inset_y, rx1 + inset_x:rx2 - inset_x]
+            if raw_cropped_face.size == 0:
+                raw_cropped_face = cropped_face
 
             # DOWNSIZE if image exceeds max dimension (similar to passport vision LLM)
             # This reduces database storage while maintaining quality for verification
@@ -113,7 +135,7 @@ class FaceExtractionService:
 
             edges_extended = sum([extends_to_left, extends_to_right, extends_to_top, extends_to_bottom])
 
-            if edges_extended >= 2:
+            if document_type == 'selfie' and edges_extended >= 2:
                 self.logger.warning(f"Face extends to {edges_extended} edges - likely cropped")
                 raise FaceExtractionError(
                     f"Face appears to be partially cropped. "
@@ -129,8 +151,9 @@ class FaceExtractionService:
                 'extraction_method': f'deepface_{DEEPFACE_DETECTOR_BACKEND}'
             }
 
-            # Calculate quality metrics (needed for adaptive threshold and metadata)
-            quality_metrics = self._calculate_quality_metrics(cropped_face)
+            # Calculate quality metrics on raw un-enhanced face crop for selfies
+            quality_source_face = raw_cropped_face if document_type == 'selfie' else cropped_face
+            quality_metrics = self._calculate_quality_metrics(quality_source_face)
 
             # QUALITY CHECKS: Only perform quality checks for selfies
             # For passports and other documents, quality checks are done on the document image
@@ -156,6 +179,13 @@ class FaceExtractionService:
                         f"Selfie quality insufficient: {', '.join(failed_metrics)}. "
                         f"Please ensure good lighting, face is clearly visible, and image is in focus."
                     )
+
+                # Enforce frontal pose and unoccluded lower face (reject masks, hands covering mouth, extreme angles)
+                self._check_selfie_pose_and_occlusion(
+                    raw_image=raw_image,
+                    bbox=face_result['facial_area'],
+                    landmarks=face_result.get('landmarks', {})
+                )
             else:
                 self.logger.debug(f"Skipping quality checks for {document_type} (done on document image in preprocessing)")
 
@@ -217,8 +247,9 @@ class FaceExtractionService:
     def _load_image(self, image_bytes: bytes) -> np.ndarray:
         """Load image from bytes to numpy array."""
         try:
-            # Convert bytes to PIL Image
+            # Convert bytes to PIL Image and apply EXIF orientation transpose
             pil_image = Image.open(io.BytesIO(image_bytes))
+            pil_image = ImageOps.exif_transpose(pil_image)
 
             # Convert to RGB if necessary
             if pil_image.mode != 'RGB':
@@ -303,15 +334,17 @@ class FaceExtractionService:
         except Exception as e:
             raise FaceExtractionError(f"Failed to extract face embedding: {str(e)}") from e
 
-    async def _extract_face_with_gpu_detection(self, image: np.ndarray) -> Optional[Dict[str, Any]]:
+    async def _extract_face_with_gpu_detection(
+        self,
+        image: np.ndarray,
+        document_type: str = "selfie"
+    ) -> Optional[Dict[str, Any]]:
         """
         OPTIMIZATION: Extract face embedding with GPU-accelerated detection in one step.
 
-        This replaces the separate Haar cascade (CPU) + DeepFace embedding calls,
-        reducing processing time by using DeepFace's built-in GPU-accelerated detector.
-
         Args:
             image: Input image as numpy array (BGR format)
+            document_type: Document type ('selfie', 'passport', etc.)
 
         Returns:
             Dictionary containing embedding, cropped_face, facial_area, and confidence,
@@ -329,14 +362,32 @@ class FaceExtractionService:
 
             # Use DeepFace with GPU-accelerated detection + embedding in one call
             self.logger.debug(f"Using DeepFace with {DEEPFACE_DETECTOR_BACKEND} detector (GPU-accelerated)")
-            result = await asyncio.to_thread(
-                DeepFace.represent,
-                img_path=image_rgb,
-                model_name='Facenet512',
-                detector_backend=DEEPFACE_DETECTOR_BACKEND,  # GPU-accelerated
-                enforce_detection=True,
-                align=True  # Align face for better embedding quality
-            )
+            try:
+                result = await asyncio.to_thread(
+                    DeepFace.represent,
+                    img_path=image_rgb,
+                    model_name='Facenet512',
+                    detector_backend=DEEPFACE_DETECTOR_BACKEND,  # GPU-accelerated
+                    enforce_detection=True,
+                    align=True,  # Align face for better embedding quality
+                    expand_percentage=15  # Preserve facial contour context (forehead/chin/ears)
+                )
+            except Exception as inner_err:
+                err_text = str(inner_err)
+                # Retry without alignment when extreme close-up face bbox triggers MaxPooling2D error
+                if "MaxPooling2D" in err_text or "Negative dimension" in err_text:
+                    self.logger.warning(f"RetinaFace align failed on boundary face ({err_text}); retrying with align=False")
+                    result = await asyncio.to_thread(
+                        DeepFace.represent,
+                        img_path=image_rgb,
+                        model_name='Facenet512',
+                        detector_backend=DEEPFACE_DETECTOR_BACKEND,
+                        enforce_detection=True,
+                        align=False,
+                        expand_percentage=15
+                    )
+                else:
+                    raise
 
             # Clear TensorFlow session
             tf.keras.backend.clear_session()
@@ -348,8 +399,25 @@ class FaceExtractionService:
             # Convert to avoid TensorFlow/PyTorch conflicts
             result = convert_numpy_types(result)
 
-            # Get the first (or largest) face result
-            face_data = result[0]
+            # Sort detected faces largest-first by bounding box area
+            def _area(fd: Dict[str, Any]) -> int:
+                fa = fd.get('facial_area', {})
+                return int(fa.get('w', 0)) * int(fa.get('h', 0))
+
+            sorted_faces = sorted(result, key=_area, reverse=True)
+            max_area = max(1, _area(sorted_faces[0]))
+
+            # Reject selfies containing multiple real faces (ignore tiny <8% background artifacts)
+            if document_type == 'selfie' and len(sorted_faces) > 1:
+                significant_faces = [f for f in sorted_faces if _area(f) >= 0.08 * max_area]
+                if len(significant_faces) > 1:
+                    raise FaceExtractionError(
+                        f"Multiple faces detected in selfie (found {len(significant_faces)}, expected 1). "
+                        f"Please ensure only your face is visible in the frame."
+                    )
+
+            # Use largest face (important on passports that have a secondary ghost portrait)
+            face_data = sorted_faces[0]
             embedding = face_data['embedding']
             facial_area = face_data.get('facial_area', {})
 
@@ -377,16 +445,32 @@ class FaceExtractionService:
 
             self.logger.debug(f"GPU face detection: bbox=[{x},{y},{w},{h}], confidence={confidence:.3f}")
 
+            landmarks = {
+                k: facial_area.get(k)
+                for k in ('left_eye', 'right_eye', 'nose', 'mouth_left', 'mouth_right')
+                if facial_area.get(k) is not None
+            }
+
             return {
                 'embedding': embedding,
                 'cropped_face': cropped_face,
                 'facial_area': [x, y, x + w, y + h],  # [x1, y1, x2, y2] format
+                'landmarks': landmarks,
                 'confidence': confidence
             }
 
+        except FaceExtractionError:
+            raise
         except Exception as e:
-            self.logger.error(f"GPU face detection failed: {str(e)}")
-            # Fall back to old Haar cascade method
+            err_msg = str(e)
+            # Do NOT fall back to Haar cascade when RetinaFace cleanly ran and found no face
+            # (Haar cascade produces false positives on patterned curtains/backgrounds).
+            if "face could not be detected" in err_msg.lower() or "MaxPooling2D" in err_msg:
+                self.logger.warning(f"No valid face detected in image: {err_msg}")
+                return None
+
+            self.logger.error(f"GPU face detection failed: {err_msg}")
+            # Only fall back to Haar cascade on unexpected backend/device failures
             self.logger.warning("Falling back to Haar cascade detection")
             return await self._extract_face_with_haar_fallback(image)
 
@@ -419,20 +503,42 @@ class FaceExtractionService:
             else:
                 gray = face_image
 
-            # Sharpness (using Laplacian variance) - normalize to 0-1 range
-            sharpness_variance = cv2.Laplacian(gray, cv2.CV_64F).var()
-            # Typical range for face images: 0-1000, normalize with sigmoid-like function
+            # Sharpness (Laplacian variance) - normalize face crop to max 512px first
+            # so high-megapixel cameras (smooth skin across 1500px+) are not penalized
+            # compared to lower-resolution selfies, while preserving small-crop blur.
+            max_face_dim = max(gray.shape[:2])
+            if max_face_dim > 512:
+                scale_512 = 512.0 / max_face_dim
+                gray_for_sharpness = cv2.resize(
+                    gray,
+                    (max(1, int(gray.shape[1] * scale_512)), max(1, int(gray.shape[0] * scale_512))),
+                    interpolation=cv2.INTER_AREA
+                )
+            else:
+                gray_for_sharpness = gray
+            sharpness_variance = cv2.Laplacian(gray_for_sharpness, cv2.CV_64F).var()
             sharpness = min(1.0, sharpness_variance / 500.0)
 
-            # Brightness (mean intensity) - normalize to 0-1 range
+            # Detect heavy sensor/compression grain noise (which artificially inflates Laplacian variance)
+            median_filtered = cv2.medianBlur(gray_for_sharpness, 3)
+            grain_noise = float(np.mean(np.abs(gray_for_sharpness.astype(np.float32) - median_filtered.astype(np.float32))))
+            if grain_noise > 4.0:
+                # Severe pixel noise indicates degraded low-quality capture
+                sharpness = min(sharpness, max(0.0, 0.20 - (grain_noise - 4.0) * 0.15))
+
+            # Brightness (mean intensity) & highlight clipping (overexposure) check
             brightness_mean = np.mean(gray) / 255.0
-            # Optimal brightness is around 0.4-0.6, penalize extremes
+            overexposed_ratio = float(np.mean(gray >= 245))
             if brightness_mean < 0.4:
                 brightness = brightness_mean / 0.4  # 0-1 for dark images
-            elif brightness_mean > 0.6:
-                brightness = max(0.0, 1.0 - (brightness_mean - 0.6) / 0.4)  # 1-0 for bright images
+            elif brightness_mean > 0.65:
+                brightness = max(0.0, 1.0 - (brightness_mean - 0.65) / 0.20)  # Reject washed-out images (>0.80 -> <0.25)
             else:
-                brightness = 1.0  # Optimal range
+                brightness = 1.0  # Optimal range (0.40 - 0.65)
+
+            # Penalize severe highlight clipping (>20% blown-out pixels on face crop)
+            if overexposed_ratio > 0.20:
+                brightness = min(brightness, max(0.0, 1.0 - overexposed_ratio * 3.5))
 
             # Contrast (standard deviation) - normalize to 0-1 range
             contrast_std = np.std(gray) / 255.0
@@ -470,6 +576,95 @@ class FaceExtractionService:
                 'resolution': 0.5,
                 'face_area': 0.0
             }
+
+    def _check_selfie_pose_and_occlusion(
+        self,
+        raw_image: np.ndarray,
+        bbox: list,
+        landmarks: Dict[str, Any]
+    ) -> None:
+        """
+        Validate frontal head pose and ensure the nose/mouth region is not covered
+        by a mask, hand, or object.
+
+        Raises:
+            FaceExtractionError: When extreme pose angle or facial occlusion is detected.
+        """
+        img_h, img_w = raw_image.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(img_w, x2), min(img_h, y2)
+        fw, fh = x2 - x1, y2 - y1
+        if fw < 40 or fh < 40:
+            return
+
+        # 1. Head pose check using 5-point landmarks (reject extreme yaw or head roll)
+        left_eye = landmarks.get('left_eye')
+        right_eye = landmarks.get('right_eye')
+        nose = landmarks.get('nose')
+        if left_eye and right_eye and nose:
+            lx, ly = float(left_eye[0]), float(left_eye[1])
+            rx, ry = float(right_eye[0]), float(right_eye[1])
+            nx, _ = float(nose[0]), float(nose[1])
+            eye_dist = max(1.0, abs(lx - rx))
+            eye_mid_x = 0.5 * (lx + rx)
+            yaw_asymmetry = abs(nx - eye_mid_x) / eye_dist
+            roll_deg = float(np.degrees(np.arctan2(ly - ry, abs(lx - rx))))
+            if yaw_asymmetry > 0.12 or abs(roll_deg) > 18.0:
+                raise FaceExtractionError(
+                    f"Face is at an extreme angle (yaw={yaw_asymmetry:.2f}, tilt={abs(roll_deg):.1f} deg). "
+                    f"Please face the camera directly with your head upright."
+                )
+
+        # 2. Lower-face mask & mouth occlusion check in YCrCb color space
+        # Recover tight unexpanded face bbox (undoing expand_percentage=15 -> ~6.5% per side)
+        tx1 = x1 + int(0.065 * fw)
+        ty1 = y1 + int(0.065 * fh)
+        tx2 = x2 - int(0.065 * fw)
+        ty2 = y2 - int(0.065 * fh)
+        tfw, tfh = max(1, tx2 - tx1), max(1, ty2 - ty1)
+
+        if len(raw_image.shape) == 3 and raw_image.shape[2] == 3:
+            face_bgr = raw_image[ty1:ty2, tx1:tx2]
+            ycrcb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2YCrCb)
+            upper_patch = ycrcb[int(0.12 * tfh):int(0.35 * tfh), int(0.25 * tfw):int(0.75 * tfw)]
+            lower_patch = ycrcb[int(0.55 * tfh):int(0.90 * tfh), int(0.25 * tfw):int(0.75 * tfw)]
+            if upper_patch.size > 0 and lower_patch.size > 0:
+                upper_crcb = np.median(upper_patch[:, :, 1:3].reshape(-1, 2), axis=0)
+                lower_crcb = np.median(lower_patch[:, :, 1:3].reshape(-1, 2), axis=0)
+                # Only apply chroma checks on color images with genuine skin Cr channel
+                if upper_crcb[0] >= 133.0:
+                    dist_map = np.linalg.norm(
+                        lower_patch[:, :, 1:3].astype(np.float32) - upper_crcb,
+                        axis=2
+                    )
+                    lower_skin_match = float(np.mean(dist_map < 18.0))
+                    if lower_skin_match < 0.35 or lower_crcb[0] < 131.0:
+                        raise FaceExtractionError(
+                            "Face appears to be covered by a mask or obstruction. "
+                            "Please remove any face mask or covering so your full face is visible."
+                        )
+
+                    # 3. Hand / skin-toned object covering mouth check around mouth landmarks
+                    mouth_left = landmarks.get('mouth_left')
+                    mouth_right = landmarks.get('mouth_right')
+                    if left_eye and right_eye and mouth_left and mouth_right:
+                        eye_dist = max(1.0, abs(float(left_eye[0]) - float(right_eye[0])))
+                        mx1 = max(0, int(min(mouth_left[0], mouth_right[0])))
+                        mx2 = min(img_w, int(max(mouth_left[0], mouth_right[0])))
+                        my1 = max(0, int(min(mouth_left[1], mouth_right[1]) - 0.15 * eye_dist))
+                        my2 = min(img_h, int(max(mouth_left[1], mouth_right[1]) + 0.18 * eye_dist))
+                        if (mx2 - mx1) >= 12 and (my2 - my1) >= 8:
+                            img_ycrcb = cv2.cvtColor(raw_image[my1:my2, mx1:mx2], cv2.COLOR_BGR2YCrCb)
+                            lip_cr_boost = float(np.percentile(img_ycrcb[:, :, 1], 90) - upper_crcb[0])
+                            lip_dark_dip = float(
+                                np.median(img_ycrcb[:, :, 0]) - np.min(np.mean(img_ycrcb[:, :, 0], axis=1))
+                            )
+                            if lip_cr_boost < 2.0 and lip_dark_dip < 21.0:
+                                raise FaceExtractionError(
+                                    "Face appears to be partially covered (mouth not clearly visible). "
+                                    "Please ensure nothing is covering your face."
+                                )
 
     def _check_landmark_quality(self, face_result: Dict[str, Any]) -> Dict[str, Any]:
         """

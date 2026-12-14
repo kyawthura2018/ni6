@@ -126,6 +126,37 @@ Extensions: `.jpg/.jpeg/.png/.pdf/.bmp/.tiff/.webp`.
 Files with no type hint in the name (e.g. `362932.jpeg`, `misc.png`) fall into
 `other` and run through the generic document path in `full` mode.
 
+### 2.5 Stress testing (concurrent runs)
+
+`scripts/stress_test.py` runs the harness as N concurrent processes (one user
+per process) and aggregates per-stage latency across all logs:
+
+```bash
+# Sequential baseline first, then a concurrent run to compare against it
+poetry run python scripts/stress_test.py --mode full -c 1
+poetry run python scripts/stress_test.py --mode full -c 4
+
+# Compare the stress run against the baseline
+poetry run python scripts/stress_test.py --mode full -c 4 --compare scripts/stress_runs/<baseline_dir>
+
+# More samples than the 14 users allow: repeat the user set
+poetry run python scripts/stress_test.py --mode passport -c 8 --rounds 2
+
+# Show what would run without launching anything
+poetry run python scripts/stress_test.py --mode full -c 4 --dry-run
+```
+
+Output lands in `scripts/stress_runs/<timestamp>_cN_<mode>/`: one log per
+user-round, `summary.md` (per-stage p50/p90/p95, per-user wall time, failure
+reasons, LLM-endpoint downtime during the run) and `summary.json` (for
+`--compare`). The runner pre-flights the §1.2 tunnel, the §1.3 banks table,
+and warns when `LLM_API_URL` is empty (shadow-only mode).
+
+Keep in mind: each concurrent process loads its own copy of the ML models, so
+memory/GPU use scales with `-c`; and all processes share the single Ollama
+endpoint, which is usually the bottleneck. Re-aggregate an existing run
+directory with `--parse-only <dir>` (e.g. after tweaking parsing).
+
 ---
 
 ## 3. Generating reports

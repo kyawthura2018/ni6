@@ -1,3 +1,4 @@
+from typing import Optional
 import os
 try:
     from pydantic import BaseSettings, Field
@@ -54,6 +55,16 @@ class VerificationSettings(BaseSettings):
     bank_statement_max_age_days: int = Field(
         90,
         description="Maximum age of bank statement in days"
+    )
+
+    bank_statement_min_sharpness: float = Field(
+        12.0,
+        description="Minimum Laplacian variance on 1078px-scaled bank statement image to reject illegible blur"
+    )
+
+    reference_date: Optional[str] = Field(
+        None,
+        description="Optional ISO YYYY-MM-DD reference date override for deterministic testing; defaults to today"
     )
 
     # Passport validity settings

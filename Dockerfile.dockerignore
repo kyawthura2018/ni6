@@ -1,0 +1,155 @@
+# Slim Docker ignore file for Dockerfile (application code layer only).
+# Dependencies and pre-downloaded model weights live in im-osint-base-cuda:latest.
+# Keep .dockerignore intact for Dockerfile.base.cuda / Dockerfile.base.rocm.
+
+# Git and version control
+.git
+.gitignore
+.gitattributes
+
+# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Installer logs and test/coverage artifacts
+pip-log.txt
+pip-delete-this-directory.txt
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Type checkers & linters
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+
+# Application-specific logs, runtime data, and local DBs
+logs/
+*.log
+data/
+temp/
+uploads/
+*.db
+*.sqlite
+
+# Pre-downloaded weights (baked into base image)
+app/models/
+app/deepface/.deepface/
+app/photoholmes/weights/
+app/.cache/
+
+# Non-runtime directories not needed by Dockerfile
+scripts/
+deploy/
+schema/
+app/tests/
+app/deepface/tests/
+app/deepface/icon/
+app/deepface/benchmarks/
+app/deepface/experiments/
+app/deepface/docker/
+app/deepface/scripts/
+
+# Large model weight/binary extensions
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.joblib
+*.model
+*.bin
+*.pth
+*.dat
+*.onnx
+*.ckpt
+*.safetensors
+*.task
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# macOS / Windows
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Docker files & CI/CD
+.dockerignore
+Dockerfile.dockerignore
+.github/
+.gitlab-ci.yml
+.travis.yml
+azure-pipelines.yml
+
+# Documentation
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+LICENSE
+*.md
+docs/
+
+# Secrets & certificates
+.secrets
+config/local.py
+local_settings.py
+*.key
+*.pem
+*.crt
+
+# Backups & temp files
+*.bak
+*.backup
+*.old
+*.orig
+*.tmp
+*.temp
+*.prof
+*.profile

@@ -181,7 +181,7 @@ def normalize_for_matching(name: str) -> str:
     """
     Normalize a name for fuzzy matching.
 
-    Removes common punctuation, extra spaces, and converts to lowercase.
+    Removes salutations/patronymics, common punctuation, extra spaces, and converts to lowercase.
 
     Args:
         name: Name to normalize
@@ -191,18 +191,66 @@ def normalize_for_matching(name: str) -> str:
     """
     if not name:
         return ""
-    # Remove common punctuation and extra whitespace
-    # Include forward slash to normalize S/O, D/O, A/L patterns
-    normalized = name.lower()
+    import re
+    cleaned = clean_name_for_storage(name) or ""
+    # Also remove trailing salutations (e.g., "MAUNG MR.")
+    cleaned = re.sub(
+        r'\s+\b(?:mr|mrs|ms|miss|dr|prof|rev|hon|sr|jr|smt|shri|kum|sri|shrimati)\.?$',
+        '',
+        cleaned,
+        flags=re.IGNORECASE
+    )
+    normalized = cleaned.lower()
     for char in ',.-_\'"`/':
         normalized = normalized.replace(char, ' ')
-    # Collapse multiple spaces
+    # Remove standalone patronymic tokens left after slash replacement (e.g. "s o", "d o", "w o", "a l")
+    normalized = re.sub(r'\b(?:s|d|w|b)\s+o\b', ' ', normalized)
+    normalized = re.sub(r'\ba\s+l\b', ' ', normalized)
     return ' '.join(normalized.split())
+
+
+def _all_short_tokens_match_complete_tokens(short_tokens: list, long_tokens: list) -> tuple:
+    """
+    Check whether every token in short_tokens matches a distinct complete token in long_tokens.
+
+    Returns:
+        (all_matched: bool, reordered_long_tokens: list)
+    """
+    if not short_tokens or not long_tokens:
+        return False, long_tokens
+
+    used = set()
+    matched_long = []
+    for st in short_tokens:
+        if len(st) < 4:
+            return False, long_tokens
+        best_idx = None
+        best_sim = 0.0
+        for idx, lt in enumerate(long_tokens):
+            if idx in used:
+                continue
+            len_ratio = min(len(st), len(lt)) / max(1, max(len(st), len(lt)))
+            if len_ratio < 0.85:
+                continue
+            sim = jaro_winkler_similarity(st, lt)
+            if sim >= 0.93 and sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+        if best_idx is None:
+            return False, long_tokens
+        used.add(best_idx)
+        matched_long.append(long_tokens[best_idx])
+
+    remaining = [lt for idx, lt in enumerate(long_tokens) if idx not in used]
+    return True, matched_long + remaining
 
 
 def fuzzy_match_names(name1: str, name2: str) -> float:
     """
-    Perform fuzzy matching between two names using Jaro-Winkler.
+    Perform fuzzy matching between two names:
+    - Token-order insensitive (e.g., "Maung Shein" vs "Shein Maung" -> 1.0)
+    - Supports single complete given/surname token (e.g., "Maung" vs "Maung Shein" -> ~0.89)
+    - Penalizes truncated/incomplete fragments (e.g., "Mau" vs "Maung Shein" -> ~0.45)
 
     Args:
         name1: First name
@@ -213,7 +261,32 @@ def fuzzy_match_names(name1: str, name2: str) -> float:
     """
     norm1 = normalize_for_matching(name1)
     norm2 = normalize_for_matching(name2)
-    return jaro_winkler_similarity(norm1, norm2)
+    if not norm1 and not norm2:
+        return 1.0
+    if not norm1 or not norm2:
+        return 0.0
+
+    tokens1 = norm1.split()
+    tokens2 = norm2.split()
+
+    direct_jw = jaro_winkler_similarity(norm1, norm2)
+    sorted_jw = jaro_winkler_similarity(' '.join(sorted(tokens1)), ' '.join(sorted(tokens2)))
+    best_jw = max(direct_jw, sorted_jw)
+
+    chars1 = sum(len(t) for t in tokens1)
+    chars2 = sum(len(t) for t in tokens2)
+    char_ratio = min(chars1, chars2) / max(1, max(chars1, chars2))
+
+    if char_ratio < 0.75:
+        short_tokens, long_tokens = (tokens1, tokens2) if chars1 <= chars2 else (tokens2, tokens1)
+        is_complete_subset, reordered_long = _all_short_tokens_match_complete_tokens(short_tokens, long_tokens)
+        if is_complete_subset:
+            aligned_jw = jaro_winkler_similarity(' '.join(short_tokens), ' '.join(reordered_long))
+            best_jw = max(best_jw, aligned_jw)
+        else:
+            best_jw = best_jw * (char_ratio ** 0.5)
+
+    return min(1.0, best_jw)
 
 
 def get_match_details(name1: str, name2: str) -> dict:
@@ -234,4 +307,5 @@ def get_match_details(name1: str, name2: str) -> dict:
         'normalized_name1': norm1,
         'normalized_name2': norm2,
         'jaro_winkler_similarity': round(jaro_winkler_similarity(norm1, norm2), 4),
+        'fuzzy_match_similarity': round(fuzzy_match_names(name1, name2), 4),
     }

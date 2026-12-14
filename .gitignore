@@ -26,6 +26,8 @@ deploy/pids.txt
 # Test data
 scripts/test_data/
 scripts/test_reports/
+scripts/stress_runs/
+scripts/test_logs/
 
 # Cache folders
 cache/

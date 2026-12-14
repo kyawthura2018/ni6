@@ -46,7 +46,15 @@ from collections import defaultdict
 from datetime import datetime
 
 # Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _REPO_ROOT)
+
+# Ensure Legacy Keras 2 (tf_keras), Matplotlib cache, and bundled DeepFace weights are configured BEFORE TensorFlow loads
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/ni6_mpl_cache")
+_BUNDLED_DEEPFACE = os.path.join(_REPO_ROOT, "app", "deepface")
+if os.path.isdir(os.path.join(_BUNDLED_DEEPFACE, ".deepface")):
+    os.environ.setdefault("DEEPFACE_HOME", _BUNDLED_DEEPFACE)
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -281,10 +289,12 @@ class PassportTester:
         from app.repositories.face_biometrics_repository import FaceBiometricsRepository
         from app.core.db.database import get_db_connection_context
         from ecdsa import SigningKey, SECP256k1
+        import fcntl
         import uuid
 
         user_data = None
         original_skip_face = None
+        face_db_lock_file = None
 
         try:
             # Configure skip_face_matching if requested
@@ -294,6 +304,55 @@ class PassportTester:
                 verification_settings.skip_face_matching = True
                 if verbose:
                     print("Note: Face matching SKIPPED (passport-only mode)")
+
+            # Extract selfie embedding BEFORE acquiring the DB lock so CPU-heavy face extraction
+            # still runs in parallel across workers.
+            selfie_embedding = None
+            if selfie_path is not None and not skip_face_matching:
+                try:
+                    from app.services.face_extraction_service import FaceExtractionService
+
+                    with open(selfie_path, 'rb') as f:
+                        selfie_bytes = f.read()
+
+                    selfie_result = await FaceExtractionService().extract_face_embedding(
+                        image_bytes=selfie_bytes,
+                        public_key=None,
+                        user_identity_id="test_selfie_preextract",
+                        document_type="selfie"
+                    )
+                    selfie_embedding = selfie_result.get('face_embedding') if selfie_result else None
+                    if not selfie_embedding and verbose:
+                        print("Warning: selfie embedding extraction failed - face matching will fail")
+                except Exception as e:
+                    self.logger.warning(f"Selfie extraction for face matching failed: {e}")
+                    if verbose:
+                        print(f"Warning: selfie extraction failed: {e}")
+
+            # When registering a selfie in face_biometrics, serialize the DB window across parallel
+            # test workers so two workers sharing the same test person's face (e.g. MAUNG SHEIN)
+            # never trip the MySQL duplicate-face trigger ("Face already registered under a different identity").
+            if selfie_embedding is not None and not skip_face_matching:
+                face_db_lock_file = open('/tmp/ni6_passport_face_db.lock', 'w')
+                await asyncio.to_thread(fcntl.flock, face_db_lock_file.fileno(), fcntl.LOCK_EX)
+
+                # Clean up any orphaned TST (+9999999999) test rows left by interrupted prior runs
+                try:
+                    with get_db_connection_context() as conn:
+                        with conn.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT user_identity_id FROM user_keys WHERE mobile_number = %s AND country_code = %s",
+                                ("+9999999999", "TST")
+                            )
+                            stale_ids = [row[0] for row in (cursor.fetchall() or []) if row and row[0]]
+                            for stale_id in stale_ids:
+                                cursor.execute("DELETE FROM face_biometrics WHERE user_identity_id = %s", (stale_id,))
+                                cursor.execute("DELETE FROM user_keys WHERE user_identity_id = %s", (stale_id,))
+                                cursor.execute("DELETE FROM user_identity_index WHERE id = %s", (stale_id,))
+                            if stale_ids:
+                                conn.commit()
+                except Exception as cleanup_err:
+                    self.logger.debug(f"Stale test user cleanup skipped: {cleanup_err}")
 
             # Create test user for pipeline
             timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
@@ -327,33 +386,16 @@ class PassportTester:
                 "client_public_key": pub_key_hex
             }
 
-            # Register the selfie under the test user so the pipeline's
-            # face-matching step finds a stored embedding for this identity
-            if selfie_path is not None and not skip_face_matching:
+            # Register the pre-extracted selfie embedding under the test user
+            if selfie_embedding is not None and not skip_face_matching:
                 try:
-                    from app.services.face_extraction_service import FaceExtractionService
-                    from app.repositories.face_biometrics_repository import FaceBiometricsRepository
-
-                    with open(selfie_path, 'rb') as f:
-                        selfie_bytes = f.read()
-
-                    selfie_result = await FaceExtractionService().extract_face_embedding(
-                        image_bytes=selfie_bytes,
-                        public_key=None,
+                    FaceBiometricsRepository().create_face_biometric(
                         user_identity_id=user_identity_id,
-                        document_type="selfie"
+                        face_embedding=selfie_embedding,
+                        model_name='deepface_facenet512'
                     )
-                    selfie_embedding = selfie_result.get('face_embedding') if selfie_result else None
-                    if selfie_embedding:
-                        FaceBiometricsRepository().create_face_biometric(
-                            user_identity_id=user_identity_id,
-                            face_embedding=selfie_embedding,
-                            model_name='deepface_facenet512'
-                        )
-                        if verbose:
-                            print(f"Selfie embedding registered for test user (from {selfie_path.name})")
-                    elif verbose:
-                        print("Warning: selfie embedding extraction failed - face matching will fail")
+                    if verbose:
+                        print(f"Selfie embedding registered for test user (from {selfie_path.name})")
                 except Exception as e:
                     self.logger.warning(f"Selfie registration for face matching failed: {e}")
                     if verbose:
@@ -474,6 +516,14 @@ class PassportTester:
                 except Exception as e:
                     self.logger.warning(f"Failed to cleanup test user: {e}")
 
+            # Release cross-worker face_biometrics lock AFTER deleting test user
+            if face_db_lock_file is not None:
+                try:
+                    fcntl.flock(face_db_lock_file.fileno(), fcntl.LOCK_UN)
+                    face_db_lock_file.close()
+                except Exception:
+                    pass
+
             # Restore original skip_face_matching setting
             if original_skip_face is not None:
                 from app.config.verification_config import verification_settings
@@ -549,12 +599,13 @@ class BankStatementTester:
             # Add name cross-check if passport name provided (separate from main validation)
             if passport_name and extracted_data.get('account_holder_name'):
                 from app.utils.string_matching import fuzzy_match_names
+                from app.config.verification_config import verification_settings
                 similarity_score = round(fuzzy_match_names(passport_name, extracted_data['account_holder_name']) * 100, 1)
                 extracted_data['name_cross_check'] = {
                     'passport_name': passport_name,
                     'bank_name': extracted_data['account_holder_name'],
                     'similarity': similarity_score,
-                    'passed': similarity_score >= 70.0
+                    'passed': similarity_score >= verification_settings.name_match_threshold
                 }
 
             if verbose:
@@ -893,8 +944,9 @@ class PanCardTester:
 
             if passport_name and extracted_data.get('full_name'):
                 from app.utils.string_matching import fuzzy_match_names
+                from app.config.verification_config import verification_settings
                 name_similarity = round(fuzzy_match_names(passport_name, extracted_data['full_name']) * 100, 1)
-                name_match = name_similarity >= 70.0
+                name_match = name_similarity >= verification_settings.name_match_threshold
 
                 cross_check_details['name_cross_check'] = {
                     'passport_name': passport_name,
@@ -1043,12 +1095,13 @@ class VerificationOrchestrator:
 
                 # Add face matching cross-check
                 if has_selfie and not skip_face_matching:
+                    from app.config.verification_config import verification_settings
                     face_conf = result.extracted_data.get('other_checks', {}).get('face_match_confidence')
                     user_result.cross_checks['face_match'] = {
                         'selfie': user_result.selfie_result.filename,
                         'passport': result.filename,
                         'confidence': face_conf,
-                        'passed': face_conf is not None and face_conf >= 70.0
+                        'passed': face_conf is not None and face_conf >= verification_settings.face_match_threshold
                     }
 
             # 3. Process bank statements (with name cross-check against passport)
@@ -1183,6 +1236,37 @@ class VerificationOrchestrator:
                     }
 
             results[user_name] = user_result
+
+        return results
+
+    async def run_selfie_mode(
+        self,
+        base_folder: Path,
+        filter_users: Optional[List[str]] = None,
+        verbose: bool = True
+    ) -> List[DocumentResult]:
+        """Run standalone selfie-only mode across specified user folders."""
+        results = []
+        user_folders = FileDiscovery.get_user_folders(base_folder, filter_users)
+
+        print(f"\n{'='*80}")
+        print(f"SELFIE-ONLY MODE - Scanning {len(user_folders)} user(s)")
+        print(f"{'='*80}")
+
+        for user_folder in user_folders:
+            files_by_type = FileDiscovery.scan_user_folder(user_folder)
+            selfie_files = sorted(files_by_type.get('selfie', []))
+
+            for selfie_path in selfie_files:
+                if verbose:
+                    print(f"\nUser: {user_folder.name}")
+
+                result = await self._process_selfie(selfie_path, verbose=verbose)
+                result.user = user_folder.name
+                if not result.success and result.error_message and verbose:
+                    print(f"\nResult: ✗ FAILED")
+                    print(f"  Validation Error: {result.error_message}")
+                results.append(result)
 
         return results
 
@@ -1883,8 +1967,10 @@ class ResultPrinter:
         total_users = len(results)
         passed_users = sum(
             1 for r in results.values()
-            if (r.passport_result is None or r.passport_result.success)
+            if (r.selfie_result is None or r.selfie_result.success)
+            and (r.passport_result is None or r.passport_result.success)
             and all(br.success for br in r.bank_statement_results)
+            and all(cc.get('passed', True) for cc in r.cross_checks.values())
         )
 
         print(f"Total Users: {total_users}")
@@ -1895,7 +1981,13 @@ class ResultPrinter:
     def print_document_results(results: List[DocumentResult], mode_name: str, detailed: bool = False):
         """Print summary for document-only modes (passport/bank/pan_card)."""
         # Adjust table width based on mode
-        if mode_name.lower() == 'passport':
+        if mode_name.lower() == 'selfie':
+            header = f"\n{'User':<10} {'Filename':<22} {'Status':<8} {'Time':<8} {'Details'}"
+            separator = "-" * 110
+            print("\n" + "=" * 110)
+            print(" " * 38 + f"{mode_name.upper()} MODE RESULTS")
+            print("=" * 110)
+        elif mode_name.lower() == 'passport':
             header = f"\n{'User':<10} {'Filename':<20} {'Status':<8} {'Full Name':<20} {'Passport #':<12} {'Country':<4} {'DOB':<12} {'Sex':<4} {'Expiry':<10} {'Similarity':<10} {'Time':<8}"
             separator = "-" * 130
             print("\n" + "=" * 140)
@@ -1926,7 +2018,12 @@ class ResultPrinter:
         for result in results:
             status = "✓ PASS" if result.success else "✗ FAIL"
 
-            if mode_name.lower() == 'passport':
+            if mode_name.lower() == 'selfie':
+                time_str = f"{result.elapsed_seconds:.2f}s"
+                filename = result.filename[:20] + ".." if len(result.filename) > 22 else result.filename
+                detail = "Face biometric extracted" if result.success else (result.error_message or "Selfie validation failed")[:60]
+                print(f"{result.user:<10} {filename:<22} {status:<8} {time_str:<8} {detail}")
+            elif mode_name.lower() == 'passport':
                 time_str = f"{result.elapsed_seconds:.1f}s"
                 # Extract passport data fields
                 full_name = result.extracted_data.get('full_name', '') or '-'
@@ -2124,9 +2221,9 @@ Examples:
     parser.add_argument(
         '--mode', '-m',
         type=str,
-        choices=['full', 'passport', 'bank', 'pan_card', 'auto'],
+        choices=['full', 'selfie', 'passport', 'bank', 'pan_card', 'auto'],
         default='full',
-        help='Test mode: full (all docs with cross-checks), passport (passports only), bank (bank statements only), pan_card (PAN cards only), auto (filename-based hints)'
+        help='Test mode: full (all docs with cross-checks), selfie (selfies only), passport (passports only), bank (bank statements only), pan_card (PAN cards only), auto (filename-based hints)'
     )
 
     parser.add_argument(
@@ -2169,9 +2266,21 @@ Examples:
         help='Bank statement extractor: default (GLiNER-based) or spatial (geometry-based)'
     )
 
+    parser.add_argument(
+        '--reference-date',
+        type=str,
+        default=None,
+        help='Optional ISO reference date (YYYY-MM-DD) for statement age / future-date / passport expiry checks'
+    )
+
     # OCR engine argument removed - DocTR is now the only OCR engine
 
     args = parser.parse_args()
+
+    if args.reference_date:
+        from app.config.verification_config import verification_settings
+        verification_settings.reference_date = args.reference_date
+        print(f"📅 Reference date set to: {args.reference_date}")
 
     # Configure skip flags
     if args.skip_photoholmes:
@@ -2222,6 +2331,19 @@ Examples:
         )
 
         ResultPrinter.print_full_mode_summary(results, detailed=args.detailed)
+
+    elif args.mode == 'selfie':
+        results = await orchestrator.run_selfie_mode(
+            base_folder,
+            filter_users=filter_users,
+            verbose=not args.detailed
+        )
+
+        if not results:
+            print("No selfie files found in user folders")
+            return
+
+        ResultPrinter.print_document_results(results, "Selfie", detailed=args.detailed)
 
     elif args.mode == 'passport':
         results = await orchestrator.run_passport_mode(

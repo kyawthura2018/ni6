@@ -92,6 +92,134 @@ class QwenBankStatementExtractor:
         self.llm_service = LLMService()
         self.bank_lookup = get_bank_database_lookup()
 
+    @staticmethod
+    def _detect_upright_retry_bytes(image_bytes: bytes) -> Optional[bytes]:
+        """
+        Check if a bank statement page appears rotated 90° (landscape A4) or 180° upside-down
+        (significantly denser header/table ink in bottom half than top half), and return an
+        upright JPEG copy if so; otherwise return None.
+        """
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(image_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+
+        def _top_bot_ink(g) -> Tuple[float, float]:
+            gh, _ = g.shape[:2]
+            top = float((g[int(gh * 0.05):int(gh * 0.48), :] < 200).mean())
+            bot = float((g[int(gh * 0.52):int(gh * 0.95), :] < 200).mean())
+            return top, bot
+
+        rotated = None
+        if w > h * 1.15:
+            # Landscape A4 page (rotated 90° CW or CCW, e.g. TC-042 / TC-067)
+            cw_gray = cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE)
+            ccw_gray = cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            cw_top, cw_bot = _top_bot_ink(cw_gray)
+            ccw_top, ccw_bot = _top_bot_ink(ccw_gray)
+            rot_code = (
+                cv2.ROTATE_90_CLOCKWISE
+                if (cw_top - cw_bot) >= (ccw_top - ccw_bot)
+                else cv2.ROTATE_90_COUNTERCLOCKWISE
+            )
+            rotated = cv2.rotate(img, rot_code)
+            logger.info("Detected 90°-rotated bank statement; retrying upright")
+        else:
+            top_ink, bot_ink = _top_bot_ink(gray)
+            if bot_ink > top_ink * 1.3:
+                # 180° upside-down portrait page (e.g. TC-043 / TC-068)
+                rotated = cv2.rotate(img, cv2.ROTATE_180)
+                logger.info(
+                    f"Detected 180° upside-down bank statement "
+                    f"(top_ink={top_ink:.4f}, bot_ink={bot_ink:.4f}); retrying upright"
+                )
+
+        if rotated is not None:
+            ok, enc = cv2.imencode(".jpg", rotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if ok:
+                return enc.tobytes()
+        return None
+
+    async def _extract_fields_single_orientation(
+        self,
+        image_bytes: bytes,
+        bank_name_hint: Optional[str] = None,
+        country_hint: Optional[str] = None,
+        max_retries: int = 4
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Run Qwen3-VL extraction on a single orientation of image_bytes."""
+        last_error: Optional[str] = "All extraction attempts failed"
+        for attempt in range(max_retries):
+            try:
+                system_prompt = self._build_system_prompt()
+                user_prompt = self._build_user_prompt(bank_name_hint, country_hint)
+
+                # Call vision LLM (temperature=0.0 for deterministic extraction)
+                response = await self.llm_service.call_vision_llm(
+                    image_bytes=image_bytes,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.0,
+                    max_tokens=8000
+                )
+
+                if "error" in response:
+                    last_error = str(response["error"])
+                    logger.error(f"Vision LLM extraction failed (attempt {attempt + 1}/{max_retries}): {last_error}")
+                    if attempt == max_retries - 1:
+                        return {}, last_error
+                    continue
+
+                content = response.get("content", "")
+
+                if not content and "thinking" in response:
+                    thinking = response.get("thinking", "")
+                    logger.warning(f"Content empty, thinking contains: {thinking[:200]}...")
+
+                    if "{" in thinking and "}" in thinking:
+                        json_start = thinking.rfind("{")
+                        json_end = thinking.rfind("}")
+                        if json_start >= 0 and json_end > json_start:
+                            potential_json = thinking[json_start:json_end + 1]
+                            try:
+                                json.loads(potential_json)
+                                logger.info(f"Successfully extracted JSON from thinking field ({len(potential_json)} chars)")
+                                content = potential_json
+                            except json.JSONDecodeError:
+                                last_error = "Model does not support valid JSON output. Try qwen2.5-vl:7b model."
+                                logger.error("Extracted text from thinking is not valid JSON")
+                                if attempt == max_retries - 1:
+                                    return {}, last_error
+                                continue
+                        else:
+                            last_error = "Model does not support JSON output. Try qwen2.5-vl:7b model."
+                            if attempt == max_retries - 1:
+                                return {}, last_error
+                            continue
+                    else:
+                        last_error = "Model does not support JSON output. Try qwen2.5-vl:7b model."
+                        logger.error(f"Model returned reasoning without JSON output (attempt {attempt + 1}/{max_retries})")
+                        if attempt == max_retries - 1:
+                            return {}, last_error
+                        continue
+
+                extracted_data = self._parse_llm_response(content)
+                return extracted_data, None
+
+            except Exception as e:
+                last_error = f"Parse error: {str(e)}"
+                logger.error(f"Extraction attempt {attempt + 1}/{max_retries} failed: {str(e)}")
+                if attempt == max_retries - 1:
+                    return {}, last_error
+                continue
+
+        return {}, last_error
+
     async def extract_fields(
         self,
         image_bytes: bytes,
@@ -109,95 +237,50 @@ class QwenBankStatementExtractor:
             max_retries: Maximum number of extraction attempts with different strategies
 
         Returns:
-            Tuple of (extracted_data, confidence_data):
-            - extracted_data: Dict with field values, structured as:
-                {
-                    "field_name": {"value": "...", "confidence": 0.9, "source": "..."}
-                }
-            - confidence_data: Dict with per-field confidence scores
+            Tuple of (extracted_data, confidence_data)
         """
         logger.info(f"Starting Qwen3-VL direct extraction (hints: bank={bank_name_hint}, country={country_hint})")
 
-        # Try multiple extraction strategies
-        for attempt in range(max_retries):
+        extracted_data, err = await self._extract_fields_single_orientation(
+            image_bytes=image_bytes,
+            bank_name_hint=bank_name_hint,
+            country_hint=country_hint,
+            max_retries=max_retries,
+        )
+        if err and not extracted_data:
+            return {}, {"error": err}
+
+        # Orientation retry: if any core customer field (holder, account_number, or customer_address)
+        # is missing AND ink geometry shows the page is rotated 90° or 180° upside-down (TC-042/043/067/068),
+        # orient upright and retry once.
+        holder_val = extracted_data.get("account_holder_name", {}).get("value")
+        acct_val = extracted_data.get("account_number", {}).get("value")
+        cust_addr_val = extracted_data.get("customer_address", {}).get("value")
+        if not (holder_val and acct_val and cust_addr_val):
             try:
-                # Build prompts for direct extraction
-                system_prompt = self._build_system_prompt()
-                user_prompt = self._build_user_prompt(bank_name_hint, country_hint)
-
-                # Call vision LLM
-                response = await self.llm_service.call_vision_llm(
-                    image_bytes=image_bytes,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=0.3,
-                    max_tokens=8000
-                )
-
-                if "error" in response:
-                    logger.error(f"Vision LLM extraction failed (attempt {attempt + 1}/{max_retries}): {response['error']}")
-                    if attempt == max_retries - 1:
-                        return {}, {"error": response['error']}
-                    continue
-
-                # Try to parse the response content
-                content = response.get("content", "")
-
-                # If content is empty, check if there's thinking that might contain useful info
-                if not content and "thinking" in response:
-                    thinking = response.get("thinking", "")
-                    logger.warning(f"Content empty, thinking contains: {thinking[:200]}...")
-
-                    # Try to extract JSON from thinking field
-                    # Look for a complete JSON object starting with { and ending with }
-                    if "{" in thinking and "}" in thinking:
-                        # Find the last complete JSON object in thinking
-                        # (models often output reasoning followed by JSON)
-                        json_start = thinking.rfind("{")
-                        json_end = thinking.rfind("}")
-                        if json_start >= 0 and json_end > json_start:
-                            # Extract just the JSON part
-                            potential_json = thinking[json_start:json_end + 1]
-                            # Verify it's valid JSON by trying to parse it
-                            try:
-                                import json
-                                json.loads(potential_json)
-                                logger.info(f"Successfully extracted JSON from thinking field ({len(potential_json)} chars)")
-                                content = potential_json
-                            except json.JSONDecodeError:
-                                logger.error(f"Extracted text from thinking is not valid JSON")
-                                logger.error("This model may not support JSON-only output. Consider using qwen2.5-vl:7b instead.")
-
-                                if attempt == max_retries - 1:
-                                    return {}, {"error": "Model does not support valid JSON output. Try qwen2.5-vl:7b model."}
-                                continue
-                        else:
-                            logger.error(f"Could not find complete JSON object in thinking")
-                            if attempt == max_retries - 1:
-                                return {}, {"error": "Model does not support JSON output. Try qwen2.5-vl:7b model."}
-                            continue
-                    else:
-                        logger.error(f"Model returned reasoning without JSON output (attempt {attempt + 1}/{max_retries})")
-                        logger.error("This model may not support JSON-only output. Consider using qwen2.5-vl:7b instead.")
-
-                        if attempt == max_retries - 1:
-                            return {}, {"error": "Model does not support JSON output. Try qwen2.5-vl:7b model."}
-                        continue
-
-                # Parse the LLM response
-                extracted_data = self._parse_llm_response(content)
-
-                # If we got here, extraction succeeded
-                break
-
-            except Exception as e:
-                logger.error(f"Extraction attempt {attempt + 1}/{max_retries} failed: {str(e)}")
-                if attempt == max_retries - 1:
-                    return {}, {"error": f"Parse error: {str(e)}"}
-                continue
-        else:
-            # All retries exhausted
-            return {}, {"error": "All extraction attempts failed"}
+                upright_bytes = self._detect_upright_retry_bytes(image_bytes)
+                if upright_bytes is not None:
+                    rot_data, rot_err = await self._extract_fields_single_orientation(
+                        image_bytes=upright_bytes,
+                        bank_name_hint=bank_name_hint,
+                        country_hint=country_hint,
+                        max_retries=2,
+                    )
+                    if not rot_err and rot_data:
+                        rot_score = sum(
+                            1 for k in ("account_holder_name", "account_number", "customer_address")
+                            if rot_data.get(k, {}).get("value")
+                        )
+                        orig_score = sum(
+                            1 for v in (holder_val, acct_val, cust_addr_val) if v
+                        )
+                        if rot_score >= orig_score:
+                            logger.info(
+                                f"Upright orientation retry improved field count ({orig_score} -> {rot_score})"
+                            )
+                            extracted_data = rot_data
+            except Exception as rot_exc:
+                logger.warning(f"Orientation retry skipped due to error: {rot_exc}")
 
         # Post-process: Look up SWIFT code from database based on extracted bank metadata
         bank_name = extracted_data.get("bank_name", {}).get("value")
@@ -239,7 +322,7 @@ class QwenBankStatementExtractor:
 
         CRITICAL: Must enforce JSON-only output to avoid reasoning mode.
         """
-        return """Extract bank statement information and return ONLY JSON.
+        return """Extract bank statement information from ONLY the visible text in the image and return ONLY JSON.
 
 Your response must be a single JSON object. No explanations, no thinking.
 
@@ -255,68 +338,40 @@ Format:
     "statement_date": "..."
 }
 
-Use null for missing fields.
+Use null for any field whose value is missing, blank, cropped off, or unreadable. NEVER guess or invent values.
 
-CRITICAL RULE FOR account_holder_name:
-Remove ALL salutations, titles, and prefixes. Extract ONLY the name.
-Examples: "Mr. JOHN DOE" -> "JOHN DOE", "Shri RAJ KUMAR" -> "RAJ KUMAR"
+CRITICAL RULES:
 
-CRITICAL RULE FOR Separating Name from Address:
-The account_holder_name and customer_address are SEPARATE fields.
+1. account_holder_name:
+   - Remove salutations/titles (Mr., Mrs., Ms., Dr., Shri, Smt). Extract ONLY the holder's name.
+   - Lineage markers ("S/O", "D/O", "W/O", "A/L") belong in account_holder_name, NOT customer_address.
+   - If the account holder name is blank or unreadable, return null. Never use placeholder or example names.
 
-account_holder_name format:
-- May contain "S/O" (Son Of), "D/O" (Daughter Of), "W/O" (Wife Of) - these are part of the name
-- These lineage indicators belong in account_holder_name, NOT in customer_address
-- Example: "MANOGRAN S/O THANABALAN" is the COMPLETE account_holder_name
+2. customer_address vs bank_address:
+   - customer_address = the account holder's address printed in the customer/account details section (to the right of or below labels such as "Current Address", "Mailing Address", "Correspondence Address", "Communication Address", "Address", or directly under Account Name / Account Number).
+   - Extract ALL lines of customer_address together as a single string, including mixed local script (e.g., Thai) + English street, subdistrict, district, province/state, country, and postal code (e.g., "79 ..., Lam Sai, Wang Noi, Phra Nakhon Si Ayutthaya, 13170" or "BLK 29 MARINE CRESCENT #11-25 SINGAPORE 440029").
+   - bank_address = the bank's own head-office, registered-office, or branch address (usually in the bottom page footer or top bank letterhead alongside the bank's legal company name, call-center phone, or email, e.g., "35 Sukhumvit Road, Klong Toey Nua Subdistrict, Wattana District, Bangkok 10110").
+   - If the value area next to "Current Address" / "Address" is blank/empty (no customer address text printed there), set customer_address to null. Never copy the page-footer bank_address into customer_address.
 
-customer_address format:
-- Extract ONLY the address (street, block, city, postal code)
-- DO NOT include the person's name or lineage indicators (S/O, D/O, W/O)
-- Address starts with street, block, building, or similar location identifiers
-- Example: "BLK 29 MARINE CRESCENT #11-25 SINGAPORE 440029"
+3. account_number (VERBATIM TRANSCRIPTION):
+   - Extract ONLY the value belonging to the bank account number (next to "Account Number", "Account No.", "A/C No.", or in the customer account header).
+   - Transcribe every character EXACTLY/VERBATIM as printed, INCLUDING any letters (such as 'O', 'I', 'A'-'Z') and masking characters ('*', 'X', '#').
+   - **NEVER** convert letter 'O' to digit '0' or letter 'I'/'l' to digit '1'. Compare character shapes carefully ('O' is wider/rounder than '0').
+   - If the Account Number value is blank/missing, return null. **NEVER** substitute a 3-4 digit Branch Code, Cheque No., Reference No., or transaction description number!
 
-When name and address appear together, SPLIT them:
-- "MANOGRAN S/O THANABALAN BLK 29 MARINE CRESCENT #11-25 SINGAPORE 440029"
-  -> account_holder_name: "MANOGRAN S/O THANABALAN"
-  -> customer_address: "BLK 29 MARINE CRESCENT #11-25 SINGAPORE 440029"
+4. bank_name & bank_country:
+   - bank_name = ONLY the financial institution's name or brand logo text.
+   - **NEVER** put a branch name (e.g., "... BRANCH") into bank_name. If the bank's name and logo are missing/erased, set bank_name to null (do not infer bank_name from an email domain or branch name).
+   - bank_country = 2-letter ISO country code (e.g., TH, SG, IN, AE, US, GB, MM, MY) ONLY if identifiable from explicit country/city/address/currency/bank legal entity printed on the document; otherwise null.
 
-CRITICAL RULE FOR customer_address vs bank_address:
-- **customer_address** = address belonging to the account holder (nearest to their name)
-- **bank_address** = ONLY the bank's physical branch/location address
+5. currency:
+   - Extract the 3-letter ISO currency code (e.g., THB, SGD, INR, USD, AED, MMK) ONLY if explicitly printed on the statement.
+   - If the "Currency" field is blank and no currency code/symbol is printed, set currency to null (do NOT infer currency from bank_country).
 
-**SINGLE ADDRESS RULE (MOST IMPORTANT):**
-- If there is ONLY ONE address in the entire document:
-  - That address is ALWAYS the customer_address
-  - Set bank_address to null
-  - NEVER classify a single address as bank_address
-
-- If there are TWO addresses:
-  - The address NEAREST to account_holder_name is customer_address
-  - The other address (if labeled "branch", "head office", etc.) is bank_address
-
-**Keywords indicating customer_address:**
-- "Communication Address", "Correspondence Address", "Mailing Address"
-- Address appearing near customer name
-
-**Keywords indicating bank_address:**
-- "Registered Office", "Branch", "Head Office", "HO"
-- Address labeled with bank name
-
-**Examples:**
-- Single address "H.No 1-21, SETTYGARIPALLE, Chittoor, Andhra Pradesh 517419"
-  -> customer_address: "H.No 1-21, SETTYGARIPALLE, Chittoor, Andhra Pradesh 517419"
-  -> bank_address: null
-
-- "Communication Address: 123 Main St" + "Branch: 456 Bank Ave"
-  -> customer_address: "123 Main St"
-  -> bank_address: "456 Bank Ave"
-
-Address Format Examples:
-- India: "H.No 1-21, SETTYGARIPALLE, Chittoor, Andhra Pradesh 517419"
-- Singapore: "BLK 29 MARINE CRESCENT #11-25 SINGAPORE 440029"
-- Standard: "123 Main Street, City 12345"
-
-ISO country codes: IN, SG, AE, US, GB"""
+6. statement_date:
+   - Extract the statement closing/end date (for a period like "DD/MM/YY to DD/MM/YY", always take the END date after "to") or the "Statement Date" / "Requested Date".
+   - NEVER use the start date of a statement period when an end date or requested date is present.
+   - If both Statement Period and Statement/Requested Date values are blank/missing, set statement_date to null."""
 
     def _build_user_prompt(
         self,
@@ -337,8 +392,9 @@ ISO country codes: IN, SG, AE, US, GB"""
         """
         prompt_parts = [
             "/no_think",  # Qwen3 trigger to skip thinking block generation
-            "Extract fields from this bank statement image.",
-            "CRITICAL: customer_address is the address belonging to the account holder (nearest to their name)."
+            "Extract fields from this bank statement image strictly from visible printed values.",
+            "Extract customer_address from the customer account section (all lines next to 'Current Address' / 'Mailing Address' / 'Address' or below Account Name, including mixed Thai/English lines), and put the footer/head-office address in bank_address; if the customer address value is blank, set customer_address to null.",
+            "Transcribe account_number verbatim (keep any letters like 'O' or masks like '*'); if Account Number is blank, return null (never use Branch Code or Cheque/Transaction numbers)."
         ]
 
         # Add hints if provided
@@ -352,10 +408,7 @@ ISO country codes: IN, SG, AE, US, GB"""
             if hints:
                 prompt_parts.append(f"Expected: " + ", ".join(hints))
 
-        prompt_parts.extend([
-            "Address formats include: '123 Main St, City 12345', 'BLK 29 STREET #01-123 SINGAPORE 123456', etc.",
-            "Return JSON with field values. Use null for missing fields."
-        ])
+        prompt_parts.append("Return ONLY JSON with field values. Use null for any missing or blank fields.")
 
         return " ".join(prompt_parts)
 
@@ -486,21 +539,18 @@ ISO country codes: IN, SG, AE, US, GB"""
         for field in ["account_number", "opening_balance", "closing_balance"]:
             if field in extracted_data:
                 value = extracted_data[field]["value"]
+                if value is not None and not isinstance(value, str):
+                    value = str(value)
                 if value and isinstance(value, str):
-                    # Clean account number: remove spaces and dashes, then leading special chars
                     if field == "account_number":
-                        # First remove spaces and dashes
-                        cleaned = re.sub(r'[\s\-]', '', value)
-                        # Then remove any leading special characters (non-alphanumeric)
-                        cleaned = re.sub(r'^[^a-zA-Z0-9]+', '', cleaned)
-                        # Validation: account numbers must be numeric-only (no letters)
-                        # This catches masked numbers like "5524XXXXXXXX" or invalid formats like "ACC123456"
-                        if re.search(r'[a-zA-Z]', cleaned):
-                            logger.warning(f"Account number contains letters, marking as invalid: '{cleaned}'")
-                            extracted_data[field]["value"] = None
+                        # Remove leading label punctuation (colon/dot) and whitespace/hyphens,
+                        # while preserving masking symbols ('*', '#', 'X') and letters ('O', 'A'-'Z')
+                        # so downstream validation reports specific mask/format errors instead of "missing".
+                        cleaned = re.sub(r'^[:.\s\-]+', '', value)
+                        cleaned = re.sub(r'[\s\-]', '', cleaned)
+                        extracted_data[field]["value"] = cleaned if cleaned else None
+                        if not cleaned:
                             extracted_data[field]["confidence"] = 0.0
-                        else:
-                            extracted_data[field]["value"] = cleaned
                     # Clean balance values: remove commas and spaces
                     elif field in ["opening_balance", "closing_balance"]:
                         cleaned = re.sub(r'[,\s]', '', value)
@@ -523,25 +573,24 @@ ISO country codes: IN, SG, AE, US, GB"""
                     extracted_data["statement_date"]["value"] = normalized
                     logger.debug(f"Normalized statement_date: '{value}' -> '{normalized}'")
 
-        # Fallback: Fix single-address misclassification
-        # If bank_address is set but customer_address is null, the model likely
-        # misclassified a single address as bank_address instead of customer_address
+        # Guard against bank_address leaking into customer_address:
+        # Never copy bank_address into customer_address when customer_address is missing,
+        # and clear customer_address if the model duplicated bank_address verbatim.
         bank_addr = extracted_data.get("bank_address", {}).get("value")
         customer_addr = extracted_data.get("customer_address", {}).get("value")
 
-        if bank_addr and not customer_addr:
-            # Move bank_address to customer_address and set bank_address to null
-            extracted_data["customer_address"] = {
-                "value": bank_addr,
-                "confidence": 1.0,
-                "source": "vision_llm_corrected"
-            }
-            extracted_data["bank_address"] = {
-                "value": None,
-                "confidence": 0.0,
-                "source": "vision_llm_corrected"
-            }
-            logger.info(f"Address fallback applied: moved bank_address to customer_address (single address case)")
+        if bank_addr and customer_addr:
+            norm_bank = re.sub(r'[\s,.\-]+', '', str(bank_addr)).lower()
+            norm_cust = re.sub(r'[\s,.\-]+', '', str(customer_addr)).lower()
+            if norm_bank and (norm_cust == norm_bank or norm_cust in norm_bank):
+                logger.warning(
+                    "Rejected customer_address matching bank_address (customer address missing on document)"
+                )
+                extracted_data["customer_address"] = {
+                    "value": None,
+                    "confidence": 0.0,
+                    "source": "vision_llm_filtered"
+                }
 
         return extracted_data
 
@@ -593,8 +642,10 @@ ISO country codes: IN, SG, AE, US, GB"""
         # Pattern matches word boundaries and optional dots
         titles_pattern = r'\b(?:MR|MRS|MS|MISS|DR|PROF|SIR|MADAM|SHRI|SMT|KUM|MME|HERR|FRAU|SIGNOR|SIGNORA)\.?\s*'
 
-        # Remove titles from beginning of string
+        # Remove titles from beginning or end of string (e.g., "MR. MAUNG" or "MAUNG MR.")
         cleaned = re.sub(f'^{titles_pattern}', '', name, flags=re.IGNORECASE)
+        trailing_titles_pattern = r'\s+\b(?:MR|MRS|MS|MISS|DR|PROF|SIR|MADAM|SHRI|SMT|KUM|MME|HERR|FRAU|SIGNOR|SIGNORA)\.?\s*$'
+        cleaned = re.sub(trailing_titles_pattern, '', cleaned, flags=re.IGNORECASE)
 
         # Strip any remaining leading/trailing whitespace and dots
         cleaned = cleaned.strip().strip('.')

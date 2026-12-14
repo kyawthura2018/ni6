@@ -116,34 +116,27 @@ class QwenPassportExtractor:
         # Cropping is now handled by the standardized preprocessing service
 
         # MRZ-only extraction prompts
-        system_prompt = """Extract ONLY the two Machine Readable Zone (MRZ) lines from this passport image.
+        system_prompt = """Extract ONLY the physically visible Machine Readable Zone (MRZ) lines from this passport image.
 
 CRITICAL REQUIREMENTS:
-1. BOTH lines must be EXACTLY 44 characters long - no more, no less
-2. Include ALL filler characters '<' - they are part of the MRZ format
-3. Do NOT truncate or abbreviate - return the COMPLETE lines
-4. Count characters before returning to ensure exactly 44
-
-MRZ Format:
-- LINE 1 (44 chars): Starts with 'P<' then 3-letter country code, then name separated by '<<', then passport number, ending with check digit
-- LINE 2 (44 chars): Date of birth (YYMMDD), check digit, sex (M/F), expiry date (YYMMDD), check digit, optional field, composite check digit
-
-The MRZ is at the bottom of the passport and contains many '<' filler characters.
+1. First count how many physical MRZ lines (lines with '<<<' filler characters) are actually visible on the passport (even if rotated or upside-down).
+2. A complete passport has TWO MRZ lines (~44 characters each).
+3. **CRITICAL**: If ONLY ONE physical MRZ line is visible (because the second line at the bottom was cropped off or is missing), you MUST output `LINE2: NONE`. NEVER invent, guess, or construct LINE2 from visual text!
+4. If NO MRZ lines are visible at all, output `LINE1: NONE` and `LINE2: NONE`.
+5. Include ALL visible filler characters '<' verbatim without truncating.
 
 Return ONLY in this exact format:
-LINE1: <44-character line 1>
-LINE2: <44-character line 2>
+LINE1: <visible line 1 or NONE>
+LINE2: <visible line 2 or NONE>"""
 
-VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
-
-        user_prompt = "/no_think Extract the MRZ (Machine Readable Zone) lines from this passport image. Return only LINE1 and LINE2 in the specified format."
+        user_prompt = "/no_think Extract the visible MRZ lines from this passport image. If fewer than 2 MRZ lines are physically visible on the image, set the missing line to NONE. Never invent a missing MRZ line."
 
         try:
             response = await self.llm_service.call_vision_llm(
                 image_bytes=image_bytes,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                temperature=0.1,  # Low temperature for consistency
+                temperature=0.0,  # Deterministic transcription
                 max_tokens=200  # Only need a few tokens
             )
 
@@ -158,14 +151,25 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
 
             for line in lines:
                 line = line.strip()
-                if line.startswith('LINE1:'):
+                if line.upper().startswith('LINE1:'):
                     line1 = line.split(':', 1)[1].strip().upper()
-                elif line.startswith('LINE2:'):
+                elif line.upper().startswith('LINE2:'):
                     line2 = line.split(':', 1)[1].strip().upper()
 
-            # Return MRZ lines as-is, no repair or modification
-            # For hybrid extraction, we only need LINE1 for name and LINE2 for passport number
-            if line1 and line2:
+            invalid_tokens = {"", "NONE", "NULL", "N/A", "MISSING"}
+            if line1 in invalid_tokens:
+                line1 = None
+            if line2 in invalid_tokens:
+                line2 = None
+
+            # Both MRZ lines must be genuinely present, distinct, and long enough to be real MRZ lines
+            # (prevents accepting single-line cropped MRZ or short hallucinated fragments)
+            if (
+                line1 and line2
+                and len(line1) >= 30 and len(line2) >= 36
+                and line1 != line2
+                and ('<' in line1 or '<' in line2)
+            ):
                 logger.info(f"✓ Extracted MRZ lines: LINE1={len(line1)} chars, LINE2={len(line2)} chars")
                 return (line1, line2)
             else:
@@ -330,6 +334,99 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
 
         return None
 
+    @staticmethod
+    def _bottom_mrz_score(gray_img) -> Tuple[int, float]:
+        """
+        Score whether the bottom 22% of a landscape grayscale image contains a 2-line MRZ.
+        Returns (band_count, mean_blackhat_energy).
+        """
+        import cv2
+        import numpy as np
+
+        sh, sw = gray_img.shape[:2]
+        if sh < 40 or sw < 100:
+            return 0, 0.0
+        strip = gray_img[int(sh * 0.78):, :]
+        sth, stw = strip.shape[:2]
+        rect_k = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (max(15, stw // 45), max(3, sth // 30))
+        )
+        bh = cv2.morphologyEx(strip, cv2.MORPH_BLACKHAT, rect_k)
+        energy = float(np.mean(bh))
+        _, bw = cv2.threshold(bh, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        row_density = np.mean(bw > 0, axis=1)
+        bands = 0
+        in_band = False
+        band_len = 0
+        for val in row_density:
+            if val > 0.25:
+                in_band = True
+                band_len += 1
+            else:
+                if in_band and band_len >= max(4, sth // 35):
+                    bands += 1
+                in_band = False
+                band_len = 0
+        if in_band and band_len >= max(4, sth // 35):
+            bands += 1
+        return bands, energy
+
+    @classmethod
+    def _orient_passport_for_ocr(cls, image_bytes: bytes) -> bytes:
+        """
+        Ensure passport image is upright (landscape with MRZ at the bottom) for Vision LLM OCR.
+        Handles 90° rotated (TC-022) and 180° upside-down (TC-023) passports without altering
+        the caller's original image bytes used for downstream biometric face matching (TC-147).
+        """
+        try:
+            import cv2
+            import numpy as np
+
+            arr = np.frombuffer(image_bytes, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is None:
+                return image_bytes
+
+            h, w = img.shape[:2]
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+            if h > w:
+                # Portrait orientation (rotated 90° CW or CCW): pick rotation that places MRZ at bottom
+                cw_gray = cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE)
+                ccw_gray = cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                cw_score = cls._bottom_mrz_score(cw_gray)
+                ccw_score = cls._bottom_mrz_score(ccw_gray)
+                rot_code = (
+                    cv2.ROTATE_90_CLOCKWISE
+                    if cw_score >= ccw_score
+                    else cv2.ROTATE_90_COUNTERCLOCKWISE
+                )
+                oriented = cv2.rotate(img, rot_code)
+                ok, enc = cv2.imencode(".jpg", oriented, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                if ok:
+                    logger.info(
+                        f"Auto-oriented portrait passport for OCR (cw={cw_score}, ccw={ccw_score})"
+                    )
+                    return enc.tobytes()
+            else:
+                # Landscape orientation: check if 180° upside-down (MRZ at top instead of bottom)
+                upright_bands, upright_energy = cls._bottom_mrz_score(gray)
+                rot180_gray = cv2.rotate(gray, cv2.ROTATE_180)
+                inv_bands, inv_energy = cls._bottom_mrz_score(rot180_gray)
+                if inv_bands >= 2 and upright_bands < 2 and inv_energy >= upright_energy:
+                    oriented = cv2.rotate(img, cv2.ROTATE_180)
+                    ok, enc = cv2.imencode(".jpg", oriented, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    if ok:
+                        logger.info(
+                            f"Auto-oriented upside-down passport 180° for OCR "
+                            f"(upright_bands={upright_bands}, inv_bands={inv_bands})"
+                        )
+                        return enc.tobytes()
+        except Exception as e:
+            logger.debug(f"Passport OCR orientation helper skipped: {e}")
+
+        return image_bytes
+
     async def extract_fields(
         self,
         image_bytes: bytes,
@@ -342,29 +439,22 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
         Extraction strategy:
         - MRZ: Extract passport number only (from LINE2 non-standard or LINE1 standard TD3)
         - VIZ extraction: Extract all other fields including name (DOB, sex, expiry, country, etc.)
-
-        Args:
-            image_bytes: JPEG image data (already preprocessed to meet Qwen3-VL requirements)
-            country_hint: Optional country code hint for better extraction
-            max_retries: Maximum number of extraction attempts with different strategies
-
-        Returns:
-            Tuple of (extracted_data, confidence_data):
-            - extracted_data: Dict with field values, structured as:
-                {
-                    "field_name": {"value": "...", "confidence": 0.9, "source": "..."}
-                }
-            - confidence_data: Dict with per-field confidence scores
         """
         logger.info(f"Starting hybrid passport extraction (hint: country={country_hint})")
 
+        # Normalize orientation for OCR only (keeps MRZ at bottom for rotated TC-022 / upside-down TC-023)
+        ocr_image_bytes = self._orient_passport_for_ocr(image_bytes)
+
         # Step 1: Extract MRZ lines using vision LLM
         logger.info("Step 1: Attempting MRZ lines extraction...")
-        mrz_lines = await self._extract_mrz_lines_llm(image_bytes)
+        mrz_lines = await self._extract_mrz_lines_llm(ocr_image_bytes)
         logger.info(f"MRZ extraction result: mrz_lines={mrz_lines is not None}")
 
-        # Initialize MRZ-derived passport number only
+        # Initialize MRZ-derived fallback fields
         mrz_passport_number = None
+        mrz_full_name = None
+        mrz_country_alpha3 = None
+        mrz_dob_iso = None
 
         if mrz_lines:
             line1, line2 = mrz_lines
@@ -376,11 +466,36 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
                 mrz_passport_number = passport_number
                 logger.info(f"Passport number from MRZ: {mrz_passport_number}")
 
+            # Extract name and country code from LINE1 for VIZ-missing fallback (TC-027, TC-028, TC-031)
+            if len(line1) >= 5 and line1[2:5].isalpha():
+                mrz_country_alpha3 = line1[2:5].upper()
+            surname_mrz, given_mrz = self._extract_name_from_line1(line1)
+            combined_mrz_name = " ".join(p for p in [surname_mrz, given_mrz] if p).strip()
+            if not combined_mrz_name and len(line1) > 5:
+                # Single-component MRZ name (e.g. PVMMRMAUNG<SHEIN<<<< where '<' separates tokens without '<<')
+                raw_name_part = line1[5:].split('<<')[0].replace('<', ' ').strip()
+                if raw_name_part:
+                    combined_mrz_name = raw_name_part
+            if combined_mrz_name:
+                mrz_full_name = combined_mrz_name
+
+            # Extract DOB from LINE2 (either standard TD3 or non-standard prepended format) for TC-029
+            dob_match = re.search(r'[A-Z]{3}(\d{6})[0-9<][MFX<]\d{6}', line2)
+            if dob_match:
+                mrz_dob_iso = self._normalize_date(dob_match.group(1))
+
         # Step 2: Run full VIZ extraction for all other fields (including name)
         logger.info("Step 2: Running VIZ extraction for all fields...")
-        extracted_data, confidence_data = await self._viz_extraction(image_bytes, country_hint, max_retries)
+        extracted_data, confidence_data = await self._viz_extraction(ocr_image_bytes, country_hint, max_retries)
 
-        # Step 3: Merge MRZ data (override only passport number from MRZ, NOT name)
+        # Record whether 2 valid MRZ lines were extracted
+        extracted_data["mrz_two_lines_valid"] = {
+            "value": bool(mrz_lines),
+            "confidence": 1.0,
+            "source": "MRZ_CHECK"
+        }
+
+        # Step 3: Merge MRZ data (override passport_number, and fill missing VIZ name/country/DOB; NEVER override missing VIZ expiry)
         if mrz_passport_number:
             extracted_data["passport_number"] = {
                 "value": mrz_passport_number,
@@ -388,6 +503,38 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
                 "source": "MRZ_LINE2"
             }
             logger.info(f"Merged passport number from MRZ: {mrz_passport_number}")
+
+        if mrz_full_name and not (extracted_data.get("full_name", {}) or {}).get("value"):
+            extracted_data["full_name"] = {
+                "value": mrz_full_name,
+                "confidence": 0.95,
+                "source": "MRZ_LINE1"
+            }
+            logger.info(f"Recovered missing VIZ full_name from MRZ: {mrz_full_name}")
+
+        if mrz_country_alpha3:
+            from app.utils.country_code_converter import convert_alpha3_to_alpha2
+            alpha2 = convert_alpha3_to_alpha2(mrz_country_alpha3) or mrz_country_alpha3
+            if not (extracted_data.get("passport_country", {}) or {}).get("value"):
+                extracted_data["passport_country"] = {
+                    "value": alpha2,
+                    "confidence": 0.95,
+                    "source": "MRZ_LINE1"
+                }
+            if not (extracted_data.get("nationality", {}) or {}).get("value"):
+                extracted_data["nationality"] = {
+                    "value": alpha2,
+                    "confidence": 0.95,
+                    "source": "MRZ_LINE1"
+                }
+
+        if mrz_dob_iso and not (extracted_data.get("date_of_birth", {}) or {}).get("value"):
+            extracted_data["date_of_birth"] = {
+                "value": mrz_dob_iso,
+                "confidence": 0.95,
+                "source": "MRZ_LINE2"
+            }
+            logger.info(f"Recovered missing VIZ date_of_birth from MRZ: {mrz_dob_iso}")
 
         # Recompute confidence scores after merging
         confidence_data = self._compute_confidence_scores(extracted_data)
@@ -434,7 +581,7 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
                     image_bytes=image_bytes,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
-                    temperature=0.3,
+                    temperature=0.0,
                     max_tokens=8000
                 )
 
@@ -520,16 +667,16 @@ VERIFY: Both lines must be exactly 44 characters. Count before returning!"""
 
         CRITICAL: Must enforce JSON-only output to avoid reasoning mode.
         """
-        return """Extract passport information from the VISUAL (human-readable) parts of the passport and return ONLY JSON.
+        return """Extract passport information from the passport image and return ONLY JSON.
 
 Your response must be a single JSON object. No explanations, no thinking.
 
 Format:
 {
     "passport_number": "...",
-    "full_name": "...",  // OR use surname + given_names
-    "surname": "...",  // For passports with separate surname field
-    "given_names": "...",  // For passports with separate given names field
+    "full_name": "...",
+    "surname": "...",
+    "given_names": "...",
     "date_of_birth": "YYYY-MM-DD",
     "nationality": "...",
     "sex": "M/F",
@@ -542,11 +689,10 @@ Format:
 
 Use null for missing fields.
 
-EXTRACT FROM VISUAL (HUMAN-READABLE) PARTS:
-- Look at the main passport page with personal details
-- Read text from labels and values printed on the passport
-- DO NOT extract from MRZ (Machine Readable Zone) - those fields are handled separately
-- Focus on: Name, DOB, Sex, Expiry, Country, Place of Birth, Issuing Authority
+EXTRACTION PRIORITY RULES:
+- Read fields from the human-readable Visual Inspection Zone (VIZ) first.
+- If a printed VIZ field for passport_number, full_name, nationality, passport_country, date_of_birth, or sex is blank/erased on a complete passport, recover it from the visible MRZ lines.
+- **CRITICAL FOR date_of_expiry**: Extract date_of_expiry ONLY from the printed human-readable "Date of Expiry" / "Expiration Date" field in the VIZ. If the VIZ expiry date is blank/erased, set "date_of_expiry": null (DO NOT copy expiry from MRZ when VIZ expiry is missing).
 
 FIELD EXTRACTION RULES:
 
@@ -622,9 +768,7 @@ ISO country codes: IN, SG, AE, US, GB, MY, MM, TH, VN, PH, ID, BD, PK, LK, NP"""
         prompt_parts = [
             "/no_think",  # Qwen3 trigger to skip thinking block generation
             "Extract passport fields from this passport image.",
-            "PRIORITIZE MRZ (Machine Readable Zone) - the bottom two lines with <<<<< patterns.",
-            "MRZ is most reliable: extract passport_number, dates, sex, country_code, names from MRZ first.",
-            "MRZ format: Line 1 = P<COUNTRY<SURNAME<<GIVEN<NAMES<PASSPORT<<<NUMBER, Line 2 = DOB+SEX+EXPIRY"
+            "Read human-readable VIZ fields first; use MRZ as fallback for missing name, passport_number, country, or date_of_birth, EXCEPT date_of_expiry which MUST be null if the human-readable Date of Expiry field is missing/erased."
         ]
 
         # Add hints if provided
@@ -632,8 +776,7 @@ ISO country codes: IN, SG, AE, US, GB, MY, MM, TH, VN, PH, ID, BD, PK, LK, NP"""
             prompt_parts.append(f"Expected country: {country_hint}")
 
         prompt_parts.extend([
-            "Only use human-readable text if MRZ is missing or unclear.",
-            "Return JSON with field values. Use null for missing fields.",
+            "Return ONLY JSON with field values. Use null for missing fields.",
             "All dates must be in YYYY-MM-DD format."
         ])
 
@@ -920,6 +1063,15 @@ ISO country codes: IN, SG, AE, US, GB, MY, MM, TH, VN, PH, ID, BD, PK, LK, NP"""
 
         date_str = str(date_str).strip()
 
+        # Check MRZ 6-digit YYMMDD format FIRST (otherwise dateutil parses '951001' as year 1001!)
+        if re.match(r'^\d{6}$', date_str):
+            yy = int(date_str[0:2])
+            mm = int(date_str[2:4])
+            dd = int(date_str[4:6])
+            if 1 <= mm <= 12 and 1 <= dd <= 31:
+                yyyy = 1900 + yy if yy >= 50 else 2000 + yy
+                return f"{yyyy}-{mm:02d}-{dd:02d}"
+
         # Try to use the existing date parser utility
         try:
             from app.utils.date_parser import parse_date_to_mariadb
@@ -929,16 +1081,6 @@ ISO country codes: IN, SG, AE, US, GB, MY, MM, TH, VN, PH, ID, BD, PK, LK, NP"""
                 return parsed_date.strftime('%Y-%m-%d')
         except Exception as e:
             logger.debug(f"Date parser failed for {date_str}: {e}")
-
-        # Fallback: Manual parsing for common formats
-        # MRZ format: YYMMDD
-        if re.match(r'^\d{6}$', date_str):
-            yy = int(date_str[0:2])
-            mm = date_str[2:4]
-            dd = date_str[4:6]
-            # Convert 2-digit year to 4-digit
-            yyyy = 1900 + yy if yy >= 50 else 2000 + yy
-            return f"{yyyy}-{mm}-{dd}"
 
         # DD/MM/YYYY or DD-MM-YYYY
         match = re.match(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$', date_str)

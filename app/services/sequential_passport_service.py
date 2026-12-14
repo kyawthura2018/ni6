@@ -93,6 +93,105 @@ class SequentialPassportService:
         self.detailed_analysis_service = DetailedAnalysisService()
 
     # =========================================================================
+    # Completeness & Reference Date Helpers
+    # =========================================================================
+
+    def _get_reference_date(self) -> date:
+        """Return configured reference_date (YYYY-MM-DD) if set, otherwise date.today()."""
+        ref_str = getattr(verification_settings, 'reference_date', None)
+        if ref_str:
+            parsed = self._parse_date(ref_str)
+            if parsed:
+                return parsed
+        return date.today()
+
+    @staticmethod
+    def _count_mrz_bands_in_strip(strip_gray: np.ndarray) -> int:
+        """Count distinct horizontal MRZ text bands inside a candidate edge strip."""
+        import cv2
+        sh, sw = strip_gray.shape[:2]
+        if sh < 12 or sw < 60:
+            return 0
+        kw = max(9, sw // 40)
+        kh = max(3, sh // 25)
+        bh = cv2.morphologyEx(
+            strip_gray,
+            cv2.MORPH_BLACKHAT,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh))
+        )
+        col_thresh = np.percentile(bh, 82)
+        row_cov = np.mean(bh > col_thresh, axis=1)
+        row_energy = np.mean(bh, axis=1) * (row_cov > 0.25)
+        mx = float(np.max(row_energy)) if row_energy.size else 0.0
+        if mx < 4.0:
+            return 0
+        active = row_energy > (mx * 0.35)
+        min_b = max(2, int(sh * 0.04))
+        bands, start = 0, None
+        for idx, val in enumerate(active):
+            if val and start is None:
+                start = idx
+            elif not val and start is not None:
+                if idx - start >= min_b:
+                    bands += 1
+                start = None
+        if start is not None and len(active) - start >= min_b:
+            bands += 1
+        return bands
+
+    def _check_passport_image_completeness(self, image_bytes: bytes) -> Tuple[bool, Optional[str]]:
+        """
+        Verify that the passport data page image is structurally complete:
+        1. Upper document header is not cropped off (ICAO TD3 page aspect is ~1.42; > 1.75 means cropped).
+        2. Two physical MRZ text bands are present along at least one document edge (supports rotated/upside-down).
+
+        Returns:
+            Tuple of (is_complete, error_reason)
+        """
+        import cv2
+        try:
+            nparr = np.frombuffer(image_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None:
+                return True, None
+            h, w = img.shape[:2]
+            if min(h, w) < 100:
+                return False, "Passport image resolution is too small"
+
+            aspect_ratio = max(w, h) / float(min(w, h))
+            if aspect_ratio > 1.75:
+                return (
+                    False,
+                    f"Passport image is incomplete: document header or margin appears cropped (aspect ratio {aspect_ratio:.2f})"
+                )
+
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            # ICAO MRZ always runs parallel to the LONG edge of the passport page:
+            # - Landscape (w >= h): bottom 18% (upright) or top 18% (upside-down 180 deg)
+            # - Portrait  (h > w):  right 18% or left 18% (rotated 90 deg CW/CCW)
+            if w >= h:
+                strips = [
+                    gray[int(h * 0.82):, int(w * 0.04):int(w * 0.96)],
+                    cv2.rotate(gray[:int(h * 0.18), int(w * 0.04):int(w * 0.96)], cv2.ROTATE_180),
+                ]
+            else:
+                strips = [
+                    cv2.rotate(gray[int(h * 0.04):int(h * 0.96), int(w * 0.82):], cv2.ROTATE_90_CLOCKWISE),
+                    cv2.rotate(gray[int(h * 0.04):int(h * 0.96), :int(w * 0.18)], cv2.ROTATE_90_COUNTERCLOCKWISE),
+                ]
+            max_mrz_bands = max(self._count_mrz_bands_in_strip(s) for s in strips)
+            if max_mrz_bands < 2:
+                return (
+                    False,
+                    f"Passport image is incomplete: full 2-line MRZ is required (detected {max_mrz_bands} MRZ line(s))"
+                )
+
+            return True, None
+        except Exception as e:
+            self.logger.warning(f"Passport completeness check skipped due to error: {e}")
+            return True, None
+
+    # =========================================================================
     # Image Manipulation Helpers for Dynamic Region Exclusion
     # =========================================================================
 
@@ -353,6 +452,23 @@ class SequentialPassportService:
                     error=error_msg,
                     error_code=DocumentErrorCode.QUALITY_CHECK_FAILED
                 )
+
+            # Check completeness for passports (reject cropped header or single-line MRZ)
+            if document_type == "passport":
+                is_complete, incomplete_reason = self._check_passport_image_completeness(prep_result['cropped_image_bytes'])
+                if not is_complete:
+                    self.logger.warning(f"Passport completeness check failed: {incomplete_reason}")
+                    current_state = self.state_service.get_verification_state(client_public_key)
+                    current_seq = self.state_service.get_sequence_no(client_public_key)
+                    return SequentialJobResponse(
+                        result=False,
+                        job_id=job_id,
+                        verification_state=current_state,
+                        sequence_no=current_seq,
+                        processing_time_seconds=round(time.time() - start_time, 2),
+                        error=incomplete_reason,
+                        error_code=DocumentErrorCode.PASSPORT_INCOMPLETE
+                    )
 
             # Get PhotoHolmes results from preprocessing
             photoholmes_results = prep_result.get('photoholmes_results')
@@ -986,6 +1102,10 @@ class SequentialPassportService:
                 # Add QwenPassportExtractor field names for compatibility
                 result["date_of_birth"] = dob_normalized
                 result["date_of_expiry"] = expiry_normalized
+                if document_data.get('has_document_header') is not None:
+                    result["has_document_header"] = document_data.get('has_document_header')
+                if document_data.get('has_two_mrz_lines') is not None:
+                    result["has_two_mrz_lines"] = document_data.get('has_two_mrz_lines')
 
                 # Debug logging: Show country code in extracted_data
                 self.logger.info(f"_build_extracted_data for passport: country_code from document_data.country_code = {document_data.country_code}")
@@ -1042,7 +1162,7 @@ class SequentialPassportService:
 
         # Minimum 6 months validity
         min_validity_days = getattr(verification_settings, 'passport_min_validity_days', 180)
-        days_until_expiry = (expiry_date - date.today()).days
+        days_until_expiry = (expiry_date - self._get_reference_date()).days
 
         return days_until_expiry >= min_validity_days
 
@@ -1124,7 +1244,7 @@ class SequentialPassportService:
         if not dob:
             return None
 
-        today = date.today()
+        today = self._get_reference_date()
         age = today.year - dob.year
 
         # Adjust if birthday hasn't occurred yet this year
@@ -1317,6 +1437,19 @@ class SequentialPassportService:
 
             preprocessed_image_bytes = prep_result['cropped_image_bytes']
             photoholmes_results = prep_result.get('photoholmes_results')
+
+            # Structural completeness check for passports (reject cropped header or single-line MRZ)
+            if document_type == "passport":
+                is_complete, incomplete_reason = self._check_passport_image_completeness(preprocessed_image_bytes)
+                if not is_complete:
+                    return self._fail_strict_result(
+                        step="completeness_check",
+                        reason=incomplete_reason,
+                        user_identity_id=user_identity_id,
+                        job_id=job_id,
+                        start_time=start_time,
+                        client_public_key=client_public_key
+                    )
 
             # ═══════════════════════════════════════════════════════════════
             # STEP 1: PhotoHolmes Authenticity Checks (from preprocessing)
@@ -2347,6 +2480,8 @@ class SequentialPassportService:
 
         # Map step to error code
         step_to_error_code = {
+            "preprocessing": DocumentErrorCode.QUALITY_CHECK_FAILED,
+            "completeness_check": DocumentErrorCode.PASSPORT_INCOMPLETE,
             "photoholmes": DocumentErrorCode.LOGICAL_FORGERY_DETECTED,
             "field_extraction": DocumentErrorCode.OCR_FAILED,
             "face_matching": DocumentErrorCode.LOGICAL_NAME_MISMATCH,

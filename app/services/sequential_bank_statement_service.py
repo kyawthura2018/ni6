@@ -591,25 +591,42 @@ class SequentialBankStatementService(DocumentProcessorBase):
             'valid': extraction_method_valid
         }
 
-        # 2. Statement age check
-        statement_date = self._parse_statement_date(extracted_data.get('statement_date'))
+        # 2. Statement date presence, format, future-date, and age check
+        raw_statement_date = extracted_data.get('statement_date')
+        statement_date = self._parse_statement_date(raw_statement_date)
         statement_age_days = None
         statement_age_valid = False
         max_age_days = getattr(self._get_verification_settings(), 'bank_statement_max_age_days', 90)
+        ref_date = self._get_reference_date()
+        statement_date_error = None
 
-        if statement_date:
-            statement_age_days = (date.today() - statement_date).days
-            statement_age_valid = statement_age_days <= max_age_days
+        if raw_statement_date is None or str(raw_statement_date).strip() == '':
+            statement_date_error = "Missing required field: statement_date"
+            validation_errors.append(statement_date_error)
+        elif statement_date is None:
+            statement_date_error = f"Invalid statement date format: '{raw_statement_date}'"
+            validation_errors.append(statement_date_error)
+        else:
+            statement_age_days = (ref_date - statement_date).days
+            if statement_age_days < 0:
+                statement_age_valid = False
+                statement_date_error = (
+                    f"Statement date is in the future: {statement_date.isoformat()} "
+                    f"({abs(statement_age_days)} days ahead)"
+                )
+                validation_errors.append(statement_date_error)
+            elif statement_age_days > max_age_days:
+                statement_age_valid = False
+                statement_date_error = f"Statement too old: {statement_age_days} days (max: {max_age_days} days)"
+                validation_errors.append(statement_date_error)
+            else:
+                statement_age_valid = True
 
         validation_results['statement_age'] = {
             'days': statement_age_days,
-            'valid': statement_age_valid
+            'valid': statement_age_valid,
+            **({'error': statement_date_error} if statement_date_error else {})
         }
-
-        if not statement_age_valid and statement_date:
-            validation_errors.append(
-                f"Statement too old: {statement_age_days} days (max: {max_age_days} days)"
-            )
 
         # 3. Bank SWIFT lookup validation
         # Get country from multiple sources in priority order:
@@ -650,14 +667,11 @@ class SequentialBankStatementService(DocumentProcessorBase):
         if not bank_found:
             validation_errors.append(error_msg)
 
-        # 4. Account number extraction method validation
-        account_number = extracted_data.get('account_number', '')
+        # 4. Account number extraction method & format validation
+        account_number = str(extracted_data.get('account_number') or '').strip()
         extraction_method = extracted_data.get('account_number_extraction_method', '')
 
-        # Account number MUST be extracted via validated methods
-        # Accept: qwen3_vl_direct (vision LLM)
-        # This prevents random numbers from being accepted as account numbers
-        valid_methods = {'qwen3_vl_direct'}
+        valid_methods = {'qwen3_vl_direct', 'pdf_text_layer'}
         extraction_valid = extraction_method in valid_methods
         validation_results['account_extraction'] = {
             'method': extraction_method,
@@ -674,6 +688,33 @@ class SequentialBankStatementService(DocumentProcessorBase):
                     f"Account number: Extracted via '{extraction_method}' method, but requires spatial extraction method (with nearby label)"
                 )
 
+        account_format_valid = True
+        account_format_error = None
+        if account_number:
+            # Reject masked account numbers (e.g. 12****123, 880***148, XXXX1234)
+            if re.search(r'[\*#•]|X{2,}|x{2,}', account_number):
+                account_format_valid = False
+                account_format_error = f"Account number is masked: '{account_number}'"
+            # Reject non-numeric characters (e.g. 12O0958, 1234AQ6, 83763334.00)
+            elif not re.fullmatch(r'\d+', account_number):
+                account_format_valid = False
+                account_format_error = f"Invalid account number format (must contain digits only): '{account_number}'"
+            # Reject implausible lengths (e.g. 3-digit branch code '883')
+            elif not (6 <= len(account_number) <= 20):
+                account_format_valid = False
+                account_format_error = (
+                    f"Invalid account number length ({len(account_number)} digits; expected 6-20 digits): '{account_number}'"
+                )
+
+            if not account_format_valid and account_format_error:
+                validation_errors.append(account_format_error)
+
+        validation_results['account_number'] = {
+            'valid': account_format_valid and bool(account_number),
+            'value': account_number or None,
+            **({'error': account_format_error} if account_format_error else {})
+        }
+
         # Return combined results
         if validation_errors:
             combined_error = '; '.join(validation_errors)
@@ -681,14 +722,24 @@ class SequentialBankStatementService(DocumentProcessorBase):
             # Determine most appropriate error code based on validation errors
             error_code = DocumentErrorCode.PROCESSING_ERROR
             for error in validation_errors:
-                if 'too old' in error.lower():
+                err_lower = error.lower()
+                if 'masked' in err_lower:
+                    error_code = DocumentErrorCode.BANK_STATEMENT_ACCOUNT_MASKED
+                    break
+                elif 'account number' in err_lower:
+                    error_code = DocumentErrorCode.BANK_STATEMENT_ACCOUNT_FORMAT_INVALID
+                    break
+                elif 'in the future' in err_lower:
+                    error_code = DocumentErrorCode.BANK_STATEMENT_FUTURE_DATE
+                    break
+                elif 'statement_date' in err_lower or 'statement date' in err_lower:
+                    error_code = DocumentErrorCode.BANK_STATEMENT_MISSING_DATE
+                    break
+                elif 'too old' in err_lower:
                     error_code = DocumentErrorCode.BANK_STATEMENT_TOO_OLD
                     break
-                elif 'not found' in error.lower() or 'not recognized' in error.lower():
+                elif 'not found' in err_lower or 'not recognized' in err_lower:
                     error_code = DocumentErrorCode.BANK_STATEMENT_BANK_NOT_RECOGNIZED
-                    break
-                elif 'account number' in error.lower():
-                    error_code = DocumentErrorCode.BANK_STATEMENT_ACCOUNT_FORMAT_INVALID
                     break
 
             return False, combined_error, {
@@ -886,7 +937,8 @@ class SequentialBankStatementService(DocumentProcessorBase):
                 date_clean = re.sub(r'(\d{1,2})([A-Z]{3})(\d{4})', r'\1 \2 \3', date_clean.upper())
 
             date_formats = [
-                "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y", "%Y%m%d",
+                "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y",
+                "%d-%m-%y", "%d/%m/%y", "%Y%m%d",
                 "%d %b %Y",   # 30 NOV 2025
                 "%d %b, %Y",  # 01 JAN, 2026 (Qwen3-VL format with comma)
                 "%d %B %Y",   # 30 November 2025
@@ -976,6 +1028,54 @@ class SequentialBankStatementService(DocumentProcessorBase):
         """Get verification settings - lazy import to avoid circular dependency."""
         from app.config.verification_config import verification_settings
         return verification_settings
+
+    def _get_reference_date(self) -> date:
+        """Return configured reference_date (YYYY-MM-DD) if set, otherwise date.today()."""
+        ref_str = getattr(self._get_verification_settings(), 'reference_date', None)
+        if ref_str:
+            parsed = self._parse_statement_date(ref_str)
+            if parsed:
+                return parsed
+        return date.today()
+
+    def _check_bank_statement_sharpness(
+        self,
+        image_bytes: bytes,
+        file_bytes: bytes,
+        is_pdf: bool
+    ) -> Tuple[bool, float]:
+        """
+        Check rendered bank statement sharpness (Laplacian variance at <=1078px)
+        to deterministically reject unreadable blurry uploads before calling the LLM.
+        """
+        import cv2
+        min_sharpness = getattr(self._get_verification_settings(), 'bank_statement_min_sharpness', 12.0)
+
+        # If a PDF has a clean ASCII text layer with recognizable banking keywords, it is digital text
+        if is_pdf:
+            try:
+                import fitz
+                doc = fitz.open(stream=file_bytes, filetype="pdf")
+                text = "\n".join(page.get_text() for page in doc)
+                doc.close()
+                if re.search(r'\b(?:account|statement|balance|currency|branch)\b', text, re.IGNORECASE):
+                    return True, 999.0
+            except Exception:
+                pass
+
+        try:
+            pil_img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+            arr = np.array(pil_img)
+            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+            h, w = gray.shape
+            if max(h, w) > _MAX_DIMENSION:
+                scale = _MAX_DIMENSION / max(h, w)
+                gray = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+            lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            return lap_var >= min_sharpness, lap_var
+        except Exception as e:
+            self.logger.warning(f"Bank statement sharpness check failed: {e}")
+            return True, 100.0
 
     # ============================================================
     # SHARED VALIDATION (used by both endpoint and test script)
@@ -1346,6 +1446,23 @@ class SequentialBankStatementService(DocumentProcessorBase):
                 image_bytes = file_bytes
                 self.logger.info(f"Using original image bytes: {len(image_bytes)} bytes")
 
+            # Step 1b: Reject severely blurry / illegible bank statements before LLM extraction
+            sharp_ok, sharp_score = self._check_bank_statement_sharpness(image_bytes, file_bytes, is_pdf)
+            min_sharpness = getattr(self._get_verification_settings(), 'bank_statement_min_sharpness', 12.0)
+            result['validation_results']['quality_check'] = {
+                'valid': sharp_ok,
+                'sharpness': round(sharp_score, 2),
+                'threshold': min_sharpness
+            }
+            if not sharp_ok:
+                result['error_message'] = (
+                    f"Bank statement quality insufficient: document is too blurry to read reliably "
+                    f"(sharpness {sharp_score:.1f} < {min_sharpness})"
+                )
+                result['error_code'] = DocumentErrorCode.QUALITY_CHECK_FAILED
+                result['elapsed_seconds'] = time.time() - start_time
+                return result
+
             # Step 2: Qwen3.5-VL Direct Extraction
             # Extract all fields directly from image using vision LLM
             # For PDFs, only page 1 was converted and processed
@@ -1436,7 +1553,18 @@ class SequentialBankStatementService(DocumentProcessorBase):
 
             # After retry loop, handle final result
             if not (fields_valid and doc_valid):
-                result['error_message'] = f"Missing required fields: {', '.join(missing_fields)}" if not fields_valid else doc_error
+                error_parts = []
+                if not fields_valid:
+                    error_parts.append(f"Missing required fields: {', '.join(missing_fields)}")
+                if not doc_valid and doc_error:
+                    for part in doc_error.split('; '):
+                        # Avoid repeating missing bank_name/statement_date if already covered
+                        if not fields_valid and part == "Bank name or country missing for validation":
+                            continue
+                        error_parts.append(part)
+                result['error_message'] = '; '.join(error_parts) if error_parts else (doc_error or 'Validation failed')
+                if doc_validation_info.get('error_code'):
+                    result['error_code'] = doc_validation_info['error_code']
                 result['extracted_data'] = self._filter_failed_validation_fields(
                     extracted_data,
                     result['validation_results']

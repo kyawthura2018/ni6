@@ -1,3 +1,9 @@
+import os as _os
+_os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+_repo_deepface_home = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "deepface")
+if _os.path.isdir(_os.path.join(_repo_deepface_home, ".deepface")):
+    _os.environ.setdefault("DEEPFACE_HOME", _repo_deepface_home)
+
 from .logger import get_logger
 
 # Forgery detection models imported lazily to avoid torch dependency issues

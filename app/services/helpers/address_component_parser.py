@@ -38,6 +38,9 @@ COUNTRY_NAME_TO_ISO = {
     "UNITED ARAB EMIRATES": "AE",
     "THAILAND": "TH",
     "THAI": "TH",
+    "MYANMAR": "MM",
+    "BURMA": "MM",
+    "MALAYSIA": "MY",
 }
 
 
@@ -198,11 +201,29 @@ class AddressComponentParser:
         # Replace newlines with spaces for parsing
         address_normalized = re.sub(r'[\n\r]+', ' ', address)
 
-        # Parse based on country
-        # Convert country name to ISO code if necessary
+        # Detect explicit country name printed in the customer address itself
+        # (takes precedence over bank_country hint when customer lives in another country, e.g. TC-055/TC-080)
+        explicit_country_iso = None
+        addr_upper = address_normalized.upper()
+        explicit_country_patterns = [
+            (r'\bSINGAPORE\b', 'SG'),
+            (r'\bTHAILAND\b', 'TH'),
+            (r'\bINDIA\b', 'IN'),
+            (r'\b(?:UNITED STATES OF AMERICA|UNITED STATES|USA)\b', 'US'),
+            (r'\b(?:UNITED KINGDOM|GREAT BRITAIN)\b', 'GB'),
+            (r'\b(?:UNITED ARAB EMIRATES|UAE)\b', 'AE'),
+            (r'\bMYANMAR\b', 'MM'),
+            (r'\bMALAYSIA\b', 'MY'),
+        ]
+        for pat, iso_code in explicit_country_patterns:
+            if re.search(pat, addr_upper):
+                explicit_country_iso = iso_code
+                break
+
+        # Parse based on explicit address country first, otherwise country_hint
         country_upper = (country_hint or "").upper()
-        # Normalize country names to ISO codes (e.g., "INDIA" -> "IN")
-        country_iso = COUNTRY_NAME_TO_ISO.get(country_upper, country_upper)
+        hint_iso = COUNTRY_NAME_TO_ISO.get(country_upper, country_upper)
+        country_iso = explicit_country_iso or hint_iso
 
         if country_iso == "IN":
             components = self._parse_indian_address(address_normalized)
@@ -217,16 +238,33 @@ class AddressComponentParser:
         elif country_iso == "TH":
             components = self._parse_thai_address(address_normalized)
         else:
-            # Generic parsing (no country-specific rules)
-            components = self._parse_generic_address(address_normalized)
+            # Generic parsing (with dynamic ISO state/region lookup when country_iso is known)
+            components = self._parse_generic_address(address_normalized, country_iso=country_iso)
 
-        # Add country hint if available (use ISO code, not full country name)
-        if country_hint and not components.get("address_country"):
+        # Add explicit address country or country_hint if parser did not populate address_country
+        if explicit_country_iso:
             components["address_country"] = {
-                "value": country_iso,  # Use ISO code (e.g., "IN" not "INDIA")
-                "confidence": 0.95,
-                "source": "country_hint"
+                "value": explicit_country_iso,
+                "confidence": 0.98,
+                "source": "parsed"
             }
+        elif country_hint and not components.get("address_country"):
+            # Only infer address_country from bank's country_hint when the customer address
+            # itself contains a valid country-specific geographic anchor (e.g. state/province/emirate
+            # for IN/US/TH/AE, or postcode for GB/SG). When province/country was erased or is
+            # unidentifiable (e.g. TC-052, TC-077, TC-156), leave address_country empty.
+            state_required_countries = {"IN", "US", "TH", "AE"}
+            has_geo_anchor = (
+                bool(components.get("address_state"))
+                if hint_iso in state_required_countries
+                else bool(components.get("address_postal") or components.get("address_state"))
+            )
+            if has_geo_anchor:
+                components["address_country"] = {
+                    "value": hint_iso,  # Use ISO code (e.g., "IN" not "INDIA")
+                    "confidence": 0.95,
+                    "source": "country_hint"
+                }
 
         return components
 
@@ -897,21 +935,9 @@ class AddressComponentParser:
 
         return components
 
-    def _parse_generic_address(self, address: str) -> Dict[str, Any]:
+    def _parse_generic_address(self, address: str, country_iso: Optional[str] = None) -> Dict[str, Any]:
         """
-        Parse generic address without country-specific rules.
-
-        Attempts basic extraction of street, city, and postal code.
-
-        Correct parsing order:
-        1. Extract postal code and remove it
-        2. What remains is the city (last meaningful word)
-
-        Args:
-            address: Normalized address text
-
-        Returns:
-            Parsed address components with address_* field names and lower confidence
+        Parse generic address, using countrystatecity state/region lookup when country_iso is known.
         """
         components = self._empty_components()
 
@@ -938,6 +964,25 @@ class AddressComponentParser:
                 address_part = address_part.replace(match.group(1), "")
                 postal_found = match.group(1)
                 break
+
+        # Step 1b: Match state/region for known ISO country (e.g. Yangon / Mandalay for MM)
+        if country_iso and len(country_iso) == 2 and country_iso.isalpha():
+            try:
+                from countrystatecity_countries import get_states_of_country
+
+                iso_states = get_states_of_country(country_iso.upper())
+                for st in sorted(iso_states, key=lambda s: len(s.name), reverse=True):
+                    st_upper = st.name.upper()
+                    pat = rf'\b{re.escape(st_upper)}\b'
+                    if re.search(pat, address_part):
+                        components["address_state"] = {
+                            "value": st.name.title(),
+                            "confidence": 0.85,
+                            "source": "parsed",
+                        }
+                        break
+            except Exception as e:
+                logger.debug(f"Generic state lookup skipped for {country_iso}: {e}")
 
         # Step 2: What remains is the city (last meaningful word after cleaning)
         address_part = address_part.strip(", \t\n-")
