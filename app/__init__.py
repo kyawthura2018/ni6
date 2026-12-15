@@ -4,7 +4,6 @@ _repo_deepface_home = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 if os.path.isdir(os.path.join(_repo_deepface_home, ".deepface")):
     os.environ.setdefault("DEEPFACE_HOME", _repo_deepface_home)
 
-from app.core import get_db_connection
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -18,22 +17,8 @@ import asyncio
 import logging
 import json
 import base64
-import os
 
 logger = logging.getLogger(__name__)
-
-
-def get_mobile_number_key(request: Request) -> str:
-    """
-    Extract mobile number from request body for rate limiting.
-    Falls back to IP address if mobile number is not available.
-    """
-    # Try to get mobile_number from request state (set by endpoint)
-    mobile_number = getattr(request.state, 'mobile_number', None)
-    if mobile_number:
-        return f"mobile:{mobile_number}"
-    # Fallback to IP-based rate limiting
-    return f"ip:{get_remote_address(request)}"
 
 
 # Initialize rate limiter with in-memory storage
@@ -94,14 +79,9 @@ async def lifespan(app: FastAPI):
 
     # 1. DeepFace warm-up (already has method)
     try:
-        from app.helper.face_recognition_factory import get_backend_name
-        backend_name = get_backend_name()
-        if backend_name == 'deepface':
-            from app.helper.deepface_helper import DeepfaceHelper
-            await DeepfaceHelper.preload_all_models()
-            logger.info("DeepFace models preloaded")
-        elif backend_name == 'insightface':
-            logger.info("Using InsightFace backend - no preload needed")
+        from app.helper.deepface_helper import DeepfaceHelper
+        await DeepfaceHelper.preload_all_models()
+        logger.info("DeepFace models preloaded")
     except Exception as e:
         logger.warning(f"Face recognition backend preload failed: {e}")
 
@@ -118,16 +98,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"DocTR preload failed: {e}")
 
-    # 3. GLiNER warm-up (initialize model for bank statement NER)
-    try:
-        from app.core.gliner_ner_model import get_gliner_ner_model
-        gliner = get_gliner_ner_model()
-        _ = gliner.get_model()
-        logger.info("GLiNER NER model preloaded")
-    except Exception as e:
-        logger.warning(f"GLiNER preload failed: {e}")
-
-    # 4. PhotoHolmes warm-up (trigger singleton initialization via __new__)
+    # 3. PhotoHolmes warm-up (trigger singleton initialization via __new__)
     # Only run on GPU servers - too slow on CPU and may cause startup issues
     try:
         import torch
@@ -151,7 +122,7 @@ async def lifespan(app: FastAPI):
         if osint_settings.enable_nlp_enhanced_analysis:
             await nlp_service.initialize()
             app.state.nlp_service = nlp_service
-            logger.info("NLP service initialized (VADER + spaCy)")
+            logger.info("NLP service initialized (LLM + spaCy)")
             logger.info("FinBERT will be loaded on first use")
         else:
             logger.info("NLP-enhanced analysis disabled via configuration")
@@ -272,14 +243,6 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down IM-OSINT API application...")
-
-    # Shutdown cleanup worker
-    try:
-        if hasattr(app.state, 'cleanup_worker') and app.state.cleanup_worker:
-            app.state.cleanup_worker.stop()
-            logger.info("Cleanup worker stopped")
-    except Exception as e:
-        logger.error(f"Error stopping cleanup worker: {e}")
 
     # Shutdown cleanup worker
     try:

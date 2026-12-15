@@ -4,7 +4,6 @@ from tempfile import NamedTemporaryFile
 from typing import Dict, List, Optional, Tuple
 
 import cv2 as cv
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from numpy.typing import NDArray
@@ -62,80 +61,6 @@ def tensor2numpy(image: Tensor) -> NDArray:
         image = image.cpu()
     img = image.numpy()
     return img.transpose(1, 2, 0) if image.ndim > 2 else img
-
-
-def plot(
-    image: Tensor | NDArray,
-    title: Optional[str] = None,
-    save_path: Optional[str] = None,
-):
-    """
-    Function for easily plotting one image.
-
-    Args:
-        image (Tensor | NDArray): The image to plot.
-        title Optional[str]: The title of the plot.
-        save_path Optional[str]: The path to save the plot to.
-    """
-    if isinstance(image, Tensor):
-        image = tensor2numpy(image)
-    plt.figure()
-    plt.imshow(image)
-    if title is not None:
-        plt.title(title)
-    plt.axis(False)
-    if save_path is not None:
-        plt.savefig(save_path)
-        print("Figure saved at:", save_path)
-    plt.show()
-
-
-def plot_multiple(
-    images: List[Tensor | NDArray],
-    title: Optional[str] = None,
-    ncols: int = 4,
-    save_path: Optional[str] = None,
-    titles: Optional[List[Optional[str]]] = None,
-):
-    """
-    Function for easily plotting multiple images.
-
-    Args:
-        images (List[Tensor | NDArray]): The images to plot.
-        title Optional[str]: The title of the plot.
-        ncols int: The number of columns in the plot.
-        save_path Optional[str]: The path to save the plot to.
-        titles Optional[List[Optional[str]]]: The titles of the images.
-    """
-    N = len(images)
-    nrows = np.ceil(N / ncols).astype(int)
-    if titles is None:
-        titles = [None] * len(images)  # type: ignore
-    if nrows > 1:
-        _, ax = plt.subplots(nrows, ncols)
-        for n, img in enumerate(images):
-            if isinstance(img, torch.Tensor):
-                img = tensor2numpy(img)
-            i = n // ncols
-            j = n % ncols
-            ax[i, j].imshow(img)
-            ax[i, j].set_title(titles[n])  # type: ignore
-            ax[i, j].set_axis_off()
-    else:
-        fig, ax = plt.subplots(1, N)
-        for n, img in enumerate(images):
-            if isinstance(img, torch.Tensor):
-                img = tensor2numpy(img)
-            ax[n].imshow(img)
-            ax[n].set_title(titles[n])  # type: ignore
-            ax[n].set_axis_off()
-    if title is not None:
-        plt.suptitle(title)
-    plt.tight_layout()
-    if save_path is not None:
-        plt.savefig(save_path)
-        print("Figure saved at:", save_path)
-    plt.show()
 
 
 def overlay_mask(img: NDArray, heatmap: NDArray) -> NDArray:

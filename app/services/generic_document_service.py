@@ -23,7 +23,6 @@ from app.dto.verification_session import SequentialJobResponse
 from app.schemas.bank_statement_schema import BankStatementData
 from app.schemas.id_card_schema import IDCardData
 from app.schemas.tax_statement_schema import TaxStatementData
-from app.schemas.passport_schema import PassportData
 from app.utils.string_matching import fuzzy_match_names, get_match_details
 from app.config.verification_config import verification_settings
 from app.services.extractors.qwen_pan_extractor import QwenPANExtractor

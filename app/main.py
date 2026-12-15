@@ -72,7 +72,6 @@ logging.getLogger('app.core.key_injection.key_injection_manager').setLevel(loggi
 logging.getLogger('app.core.key_injection.business_rules_analyzer').setLevel(logging.INFO)
 logging.getLogger('app.core.key_injection.key_field_detector').setLevel(logging.INFO)
 logging.getLogger('app.core.key_injection.spatial_analyzer').setLevel(logging.INFO)
-logging.getLogger('app.core.key_injection.simple_bank_analyzer').setLevel(logging.DEBUG)  # Enable DEBUG for clustering
 logging.getLogger('app.helper.doctr').setLevel(logging.INFO)
 logging.getLogger('app.services').setLevel(logging.INFO)
 

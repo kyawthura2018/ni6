@@ -11,10 +11,8 @@ import tensorflow as tf
 from app.deepface.deepface import DeepFace
 
 from app.schemas.selfie_otp_schema import SelfieOTPData
-from app.dto import FaceMetadata, FaceQuality, FaceLiveness
 from app.helper.doctr.document_text_extractor import DocumentTextExtractor
 from app.helper.deepface_helper import convert_numpy_types
-from app.utils.deepface_compatibility import ensure_deepface_compatibility
 from app.core import logger
 
 

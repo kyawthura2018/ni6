@@ -98,7 +98,6 @@ Always tee the output to a file — the report generator parses these logs.
 | `--skip-photoholmes` | Skip forgery detection — roughly 3× faster |
 | `--skip-face` | Skip face matching |
 | `--detailed` / `-d` | Compact output |
-| `--extractor spatial` | Bank statements: geometry-based extractor instead of default |
 
 ### 2.3 Useful invocations
 

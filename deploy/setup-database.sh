@@ -53,12 +53,6 @@ DB_ROOT_PASSWORD="${DB_ROOT_PASSWORD:-}"
 # OSSPEP database configuration
 OSSPEP_DB_NAME="${OSSPEP_DB_NAME:-osspep}"
 
-# RethinkDB configuration
-RETHINKDB_HOST="${RETHINKDB_HOST:-localhost}"
-RETHINKDB_PORT="${RETHINKDB_PORT:-28015}"
-RETHINKDB_DB="${RETHINKDB_DB:-im_osint_sync}"
-RETHINKDB_TABLE="${RETHINKDB_TABLE:-otp_events}"
-
 # Hardcoded database names
 DB_NAMES=("osint_db1" "osint_db2" "osint_db3")
 
@@ -185,126 +179,6 @@ verify_tables() {
     done
 }
 
-# Check if OSSPEP database needs migration
-check_osspep_needs_migration() {
-    local mysql_cmd="mysql -h $DB_HOST -P $DB_PORT -u $DB_USER"
-    if [ -n "$DB_PASSWORD" ]; then
-        mysql_cmd="$mysql_cmd -p$DB_PASSWORD"
-    fi
-
-    # Check if database has any tables
-    local table_count=$($mysql_cmd "$OSSPEP_DB_NAME" -e "SHOW TABLES;" 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
-
-    if [ "$table_count" -eq 0 ]; then
-        print_info "OSSPEP database exists but has no tables. Migration needed."
-        return 0  # Needs migration
-    fi
-
-    print_info "OSSPEP database already has $table_count tables. Skipping migration."
-    return 1  # Does not need migration
-}
-
-# Load OSSPEP schema (only if tables don't exist)
-load_osspep_schema() {
-    local osspep_schema_file="$PROJECT_ROOT/schema/osspep.sql"
-
-    print_info "Checking OSSPEP schema migration..."
-
-    if [ ! -f "$osspep_schema_file" ]; then
-        print_warning "OSSPEP schema file not found: $osspep_schema_file"
-        print_info "Skipping OSSPEP migration"
-        return 0
-    fi
-
-    # Check if migration is needed
-    if ! check_osspep_needs_migration; then
-        print_info "OSSPEP migration not needed (tables already exist)"
-        return 0
-    fi
-
-    print_info "Loading OSSPEP schema into $OSSPEP_DB_NAME..."
-
-    local mysql_cmd="mysql -h $DB_HOST -P $DB_PORT -u $DB_USER"
-    if [ -n "$DB_PASSWORD" ]; then
-        mysql_cmd="$mysql_cmd -p$DB_PASSWORD"
-    fi
-
-    # Load schema (uses CREATE TABLE IF NOT EXISTS, so safe to run)
-    $mysql_cmd "$OSSPEP_DB_NAME" < "$osspep_schema_file" || {
-        print_error "Failed to load OSSPEP schema into $OSSPEP_DB_NAME"
-        print_error "Check the error message above for details"
-        exit 1
-    }
-
-    # Verify tables were created
-    local table_count=$(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" "$OSSPEP_DB_NAME" -e "SHOW TABLES;" 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
-    print_success "OSSPEP schema loaded into $OSSPEP_DB_NAME ($table_count tables)"
-}
-
-setup_rethinkdb() {
-    print_info "Setting up RethinkDB..."
-
-    # Use project's virtual environment if available
-    PYTHON_CMD="python3"
-    if [ -f "$PROJECT_ROOT/venv/bin/python" ]; then
-        PYTHON_CMD="$PROJECT_ROOT/venv/bin/python"
-        print_info "Using virtual environment Python"
-    elif ! command -v python3 &> /dev/null; then
-        print_warning "Python3 not found, skipping RethinkDB setup"
-        return 0
-    fi
-
-    # Run RethinkDB setup using Python
-    $PYTHON_CMD << EOF
-import sys
-try:
-    from rethinkdb import RethinkDB
-    r = RethinkDB()
-
-    # Connect to RethinkDB
-    print("[INFO] Connecting to RethinkDB at ${RETHINKDB_HOST}:${RETHINKDB_PORT}...")
-    conn = r.connect(host="${RETHINKDB_HOST}", port=${RETHINKDB_PORT}, timeout=30)
-
-    db_name = "${RETHINKDB_DB}"
-
-    # Drop and recreate the entire database to handle duplicate tables
-    # This fixes the "ambiguous table" error that can occur with corrupted state
-    db_list = r.db_list().run(conn)
-    if db_name in db_list:
-        print(f"[INFO] Dropping existing RethinkDB database: {db_name}")
-        try:
-            r.db_drop(db_name).run(conn)
-            print(f"[INFO] Dropped database: {db_name}")
-        except Exception as e:
-            print(f"[WARNING] Error dropping database: {e}")
-
-    # Create fresh database
-    r.db_create(db_name).run(conn)
-    print(f"[INFO] Created RethinkDB database: {db_name}")
-
-    # The app will recreate tables on startup:
-    # - otp_events (via _setup_rethinkdb_otp_table in creat_table.py)
-    # - document_analysis_jobs (via _setup_rethinkdb_jobs_table in creat_table.py)
-    print("[INFO] App will recreate tables on startup")
-
-    conn.close()
-    print("[SUCCESS] RethinkDB setup completed successfully")
-
-except ImportError:
-    print("[WARNING] RethinkDB Python package not installed, skipping RethinkDB setup")
-    sys.exit(0)
-except Exception as e:
-    print(f"[ERROR] RethinkDB setup failed: {e}")
-    sys.exit(1)
-EOF
-
-    if [ $? -eq 0 ]; then
-        print_success "RethinkDB setup completed"
-    else
-        print_warning "RethinkDB setup had issues (non-fatal)"
-    fi
-}
-
 show_connection_info() {
     echo ""
     echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -334,12 +208,6 @@ show_connection_info() {
     echo ""
     echo -e "${BLUE}Note:${NC} Each OSINT instance has its own separate database"
     echo ""
-    echo -e "${YELLOW}RethinkDB:${NC}"
-    echo -e "  Host:     $RETHINKDB_HOST"
-    echo -e "  Port:     $RETHINKDB_PORT"
-    echo -e "  Database: $RETHINKDB_DB"
-    echo -e "  Tables:   All tables dropped (app will recreate on startup)"
-    echo ""
 }
 
 # Main execution
@@ -361,14 +229,8 @@ main() {
     # Load main app schemas (drop and recreate tables)
     load_schemas
 
-    # Load OSSPEP schema (only if tables don't exist)
-    load_osspep_schema
-
     # Verify
     verify_tables
-
-    # Setup RethinkDB (drop and recreate table)
-    setup_rethinkdb
 
     # Show connection info
     show_connection_info

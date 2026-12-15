@@ -20,16 +20,6 @@ class SequentialResumeService(DocumentProcessorBase):
 
     def __init__(self):
         super().__init__()
-        # Lazy load the resume extractor to avoid import issues
-        self._resume_extractor = None
-
-    @property
-    def resume_extractor(self):
-        """Lazy load the BERT NER resume extractor."""
-        if self._resume_extractor is None:
-            from app.helper.extractors.bert_ner_resume_extractor import BertNerResumeExtractor
-            self._resume_extractor = BertNerResumeExtractor()
-        return self._resume_extractor
 
     # ============================================================
     # ABSTRACT METHOD IMPLEMENTATIONS
@@ -68,47 +58,12 @@ class SequentialResumeService(DocumentProcessorBase):
         self, text_blocks: list, raw_text: str, image_bytes: bytes, is_pdf: bool
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """
-        Extract resume fields using BERT NER resume extractor.
+        Extract resume fields using regex-based extraction.
 
         Returns:
             (extracted_data, confidence_data)
         """
-        import asyncio
-
-        # Run the async extractor in sync context
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-        try:
-            resume_data = loop.run_until_complete(
-                self.resume_extractor.extract(image_bytes, is_pdf)
-            )
-        except Exception as e:
-            self.logger.warning(f"Resume extraction failed: {e}")
-            # Fall back to regex-based extraction
-            return self._extract_with_regex(raw_text)
-
-        extracted_data = self._build_extracted_data(resume_data)
-
-        # Build confidence_data based on extraction results
-        confidence_data = {}
-        for field in self.get_required_fields() + self.get_optional_fields():
-            value = extracted_data.get(field)
-            if value:
-                confidence_data[field] = {
-                    'overall_confidence': 0.75,  # Moderate confidence for NER extraction
-                    'sources': ['bert_ner']
-                }
-            else:
-                confidence_data[field] = {
-                    'overall_confidence': 0.0,
-                    'sources': []
-                }
-
-        return extracted_data, confidence_data
+        return self._extract_with_regex(raw_text)
 
     def perform_document_specific_validations(
         self, extracted_data: Dict[str, Any], user_identity: Dict[str, Any]
@@ -153,22 +108,6 @@ class SequentialResumeService(DocumentProcessorBase):
     # ============================================================
     # RESUME SPECIFIC METHODS
     # ============================================================
-
-    def _build_extracted_data(self, resume_data) -> Dict[str, Any]:
-        """Build extracted_data dict from BertNerResumeExtractor result."""
-        if not resume_data:
-            return {}
-
-        return {
-            "full_name": getattr(resume_data, 'full_name', None),
-            "email": getattr(resume_data, 'email', None),
-            "phone": getattr(resume_data, 'phone', None),
-            "address": getattr(resume_data, 'address', None),
-            "education": getattr(resume_data, 'education', None),
-            "work_experience": getattr(resume_data, 'work_experience', None),
-            "skills": getattr(resume_data, 'skills', None),
-            "raw_data": getattr(resume_data, 'raw_data', None),
-        }
 
     def _extract_with_regex(self, raw_text: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Fallback regex-based extraction for resumes."""

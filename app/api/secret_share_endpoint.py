@@ -1,8 +1,5 @@
 from fastapi import APIRouter, status, HTTPException, Depends, Body
-from app.dto.secret_share_request import (
-    SecretShareRequestPayload,
-    SecretShareResponse
-)
+from app.dto.secret_share_request import SecretShareResponse
 from app.dto.voluntary_selfie import (
     VoluntarySelfieRequest,
     VoluntarySelfieResponse
@@ -12,7 +9,6 @@ from app.dto.job_models import JobRequest, FileObject, JobStatus, JobSubmissionR
 from app.services.voluntary_selfie_service import VoluntarySelfieService
 from app.services.job_manager import JobManager
 from app.core.logger import get_logger
-from app.core.key.hybrid_crypto import HybridCrypto
 from typing import Optional, Dict, Any
 
 logger = get_logger()

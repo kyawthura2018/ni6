@@ -8,24 +8,16 @@ from app.dto import (
     UserShareKeyResponse,
     UserShareKeyRequest
 )
-from app.repositories import UserKeyRepository, OTPRepository
-from app.utils import DecodeBase64
-from app.helper import KeyHelper
+from app.repositories import UserKeyRepository
 from typing import Optional, Dict, Any
 
 class KeyService:
     def __init__(self,
                  key_repository: UserKeyRepository,
-                 otp_repository: OTPRepository,
-                 decode_base64: DecodeBase64,
-                 key_helper: KeyHelper,
                  key_pair: KeyPair,
                  salsa20_crypto: Scalsa20Crypto):
         self.logger = logger
-        self.decode_base64 = decode_base64
         self.key_repository = key_repository
-        self.otp_repository = otp_repository
-        self.key_helper = key_helper
         self.key_pair = key_pair
         self.salsa20_crypto = salsa20_crypto
 

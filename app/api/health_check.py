@@ -31,15 +31,15 @@ async def health_check() -> dict:
                 "method": "GET",
                 "description": "Health check endpoint",
             },
-              {
-                "endpoint": Endpoint.ANALYZE_RESUME,
-                "method": "POST",
-                "description": "Analyze resume",
+            {
+                "endpoint": "/health/gpu",
+                "method": "GET",
+                "description": "GPU health and memory usage check",
             },
             {
-                "endpoint": Endpoint.DETECT_FORGERY+"?text_require=true",
-                "method": "POST",
-                "description": "Detect forgery with extract data from image",
+                "endpoint": "/health/verification-state-worker",
+                "method": "GET",
+                "description": "Verification state update worker health check",
             },
             {
                 "endpoint": Endpoint.GET_KEY,
@@ -49,68 +49,63 @@ async def health_check() -> dict:
             {
                 "endpoint": Endpoint.CREATE_KEY,
                 "method": "POST",
-                "description": "Create Share Key"
+                "description": "Create Share Key",
             },
             {
-                "endpoint": Endpoint.KEY_RECOVERY,
+                "endpoint": "/api/device-key/add",
                 "method": "POST",
-                "description": "Key recovery"
+                "description": "Add additional device key for multi-device support",
             },
             {
-                "endpoint": Endpoint.DELETE_KEY_RECOVERY,
-                "method": "DELETE",
-                "description": "Delete key recovery"
-            },
-            {
-                "endpoint": Endpoint.OTP_NUMBER+"?email=example.gmail.com",
-                "method": "GET",
-                "description": "Generate and send OTP with specified length "
-            },
-            {
-                "endpoint": Endpoint.GET_ALL_VERIFICATION+"?email=example.gmail.com",
-                "method": "GET",
-                "description": "Get all verification"
-            },
-            {
-                "endpoint": Endpoint.UPDATE_MANUAL_CHECK,
-                "method": "PATCH",
-                "description": "Update manual check"
-            },
-            {
-                "endpoint": Endpoint.VERIFY + "?fake=true",
+                "endpoint": "/api/otp/",
                 "method": "POST",
-                "description": "Verification KYC Or Onboarding"
+                "description": "Request OTP with ECDSA signature verification",
             },
             {
-                "endpoint": Endpoint.EXTRACT_DATA,
+                "endpoint": "/api/otp/recovery",
                 "method": "POST",
-                "description": "Extract data from PDF"
+                "description": "Generate and send OTP for secret share recovery",
             },
             {
-                "endpoint": "/optimized/analyze",
+                "endpoint": Endpoint.OTP_NUMBER,
                 "method": "POST",
-                "description": "Analyze document using optimized 5-step workflow",
+                "description": "Generate and send OTP with specified length",
             },
             {
-                "endpoint": "/optimized/analyze-batch",
+                "endpoint": "/api/otp/legacy/{length}",
+                "method": "GET",
+                "description": "Legacy OTP generation endpoint",
+            },
+            {
+                "endpoint": "/api/jobs/analyze-async-signed",
                 "method": "POST",
-                "description": "Analyze multiple documents in batch",
+                "description": "Submit document analysis job with ECDSA signature",
             },
             {
-                "endpoint": "/optimized/status",
-                "method": "GET",
-                "description": "Get optimized analysis service status",
+                "endpoint": "/api/jobs/verification",
+                "method": "POST",
+                "description": "Get verification state and results (with signature verification)",
             },
             {
-                "endpoint": "/health/optimized",
-                "method": "GET",
-                "description": "Optimized workflow health check and device capabilities",
+                "endpoint": "/api/share/request",
+                "method": "POST",
+                "description": "Request secret share with signature verification",
             },
             {
-                "endpoint": "/health/gpu",
-                "method": "GET",
-                "description": "GPU health and memory usage check",
-            }
+                "endpoint": "/api/share/status",
+                "method": "POST",
+                "description": "Get secret share recovery status",
+            },
+            {
+                "endpoint": "/api/face/submit",
+                "method": "POST",
+                "description": "Submit voluntary selfie to improve face matching",
+            },
+            {
+                "endpoint": "/api/user/delete-presence",
+                "method": "POST",
+                "description": "Delete all user data with signature verification",
+            },
         ],
     }
 

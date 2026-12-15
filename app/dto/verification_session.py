@@ -1,18 +1,6 @@
 from pydantic import BaseModel, Field, computed_field
 from typing import Optional, Dict, Any, List
 from datetime import datetime
-from enum import Enum
-
-
-class VerificationStep(str, Enum):
-    SELFIE_PENDING = "selfie_pending"
-    SELFIE_COMPLETED = "selfie_completed"
-    PASSPORT_PENDING = "passport_pending"
-    PASSPORT_COMPLETED = "passport_completed"
-    ID_CARD_PENDING = "id_card_pending"
-    ID_CARD_COMPLETED = "id_card_completed"
-    BANK_PENDING = "bank_pending"
-    COMPLETED = "completed"
 
 
 class SequentialJobResponse(BaseModel):

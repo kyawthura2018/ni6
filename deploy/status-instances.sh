@@ -54,7 +54,7 @@ get_pid_for_port() {
 
 check_health() {
     local port=$1
-    if curl -s -f "http://localhost:$port/health" > /dev/null 2>&1; then
+    if curl -s -f "http://localhost:$port/api/health" > /dev/null 2>&1; then
         return 0  # Healthy
     else
         return 1  # Not healthy
@@ -146,7 +146,6 @@ main() {
     echo -e "  Start:   ./deploy/start-instances.sh"
     echo -e "  Stop:    ./deploy/stop-instances.sh"
     echo -e "  Logs:    tail -f deploy/logs/instance_*/server.log"
-    echo -e "  Test:    ./deploy/test-client.sh"
     echo ""
 }
 

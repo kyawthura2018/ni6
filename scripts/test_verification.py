@@ -540,8 +540,7 @@ class BankStatementTester:
         self,
         file_path: Path,
         passport_name: Optional[str] = None,
-        verbose: bool = True,
-        extractor: str = 'default'
+        verbose: bool = True
     ) -> DocumentResult:
         """
         Test a bank statement using the unified validation pipeline.
@@ -553,17 +552,10 @@ class BankStatementTester:
             file_path: Path to bank statement file
             passport_name: Optional passport name for cross-check
             verbose: Print detailed output
-            extractor: Extractor to use ('default' or 'spatial')
 
         Returns:
             DocumentResult with extraction results
         """
-        # Use spatial extractor if requested
-        if extractor == 'spatial':
-            return await self._test_with_spatial_extractor(
-                file_path, passport_name, verbose
-            )
-
         from app.services.sequential_bank_statement_service import SequentialBankStatementService
 
         try:
@@ -670,113 +662,6 @@ class BankStatementTester:
             self.logger.error(f"Bank statement test failed: {e}")
             if verbose:
                 print(f"\n✗ FAILED: {str(e)}")
-            return DocumentResult(
-                user="",
-                filename=file_path.name,
-                document_type='bank_statement',
-                success=False,
-                confidence=0.0,
-                error_message=str(e)
-            )
-
-    async def _test_with_spatial_extractor(
-        self,
-        file_path: Path,
-        passport_name: Optional[str] = None,
-        verbose: bool = True
-    ) -> DocumentResult:
-        """
-        Test a bank statement using the spatial extractor.
-
-        This uses the new geometry-based extraction algorithm.
-
-        Args:
-            file_path: Path to bank statement file
-            passport_name: Optional passport name for cross-check
-            verbose: Print detailed output
-
-        Returns:
-            DocumentResult with extraction results
-        """
-        from app.helper.extractors.spatial_bank_statement_extractor import (
-            SpatialBankStatementExtractor, ExtractionResult
-        )
-        import time
-
-        try:
-            with open(file_path, 'rb') as f:
-                file_bytes = f.read()
-
-            if verbose:
-                print(f"\n{'='*80}")
-                print(f"Testing Bank Statement (SPATIAL): {file_path.name}")
-                print(f"{'='*80}")
-
-            # Use the spatial extractor
-            start_time = time.time()
-            extractor = SpatialBankStatementExtractor()
-            result = extractor.extract(str(file_path), max_pages=1)
-            elapsed = time.time() - start_time
-
-            # Convert ExtractionResult to dict format
-            extracted_data = {
-                'account_holder_name': result.account_holder_name,
-                'account_holder_address': result.account_holder_address,  # Now street address only
-                # Address components extracted from full address
-                'address_city': result.address_city,
-                'address_state': result.address_state,
-                'address_postal': result.address_postal,
-                'address_country': result.address_country,
-                'account_number': result.account_number,
-                'bank_name': result.bank_name,
-                'bank_country': result.bank_country,
-                'bank_code': result.bank_code,  # SWIFT/IFSC code for display in test output
-                'currency': result.currency,
-                'statement_date': result.statement_date,
-                'ifsc_code': result.ifsc_code,
-                'swift_code': result.swift_code,
-            }
-
-            # Add extraction method indicator
-            extracted_data['_extraction_method'] = 'spatial'
-
-            # Add raw values for debugging
-            extracted_data['_raw_values'] = result.raw_values
-
-            # Determine success (basic validation)
-            is_valid = bool(result.account_holder_name or result.account_number)
-
-            if verbose:
-                status = "✓ PASSED" if is_valid else "✗ FAILED"
-                print(f"\nResult: {status}")
-                print(f"Processing Time: {elapsed:.2f}s")
-
-                for key, value in extracted_data.items():
-                    if key.startswith('_'):
-                        continue
-                    if value is not None:
-                        value_str = str(value)
-                        if len(value_str) > 50:
-                            value_str = value_str[:47] + "..."
-                        print(f"  {key}: {value_str}")
-
-            return DocumentResult(
-                user="",
-                filename=file_path.name,
-                document_type='bank_statement',
-                success=is_valid,
-                confidence=85.0 if is_valid else 0.0,
-                extracted_data=extracted_data,
-                elapsed_seconds=elapsed,
-                error_message=None if is_valid else "Could not extract required fields"
-            )
-
-        except Exception as e:
-            self.logger.error(f"Spatial bank statement test failed: {e}")
-            if verbose:
-                print(f"\n✗ FAILED: {str(e)}")
-            import traceback
-            traceback.print_exc()
             return DocumentResult(
                 user="",
                 filename=file_path.name,
@@ -1034,12 +919,11 @@ class PanCardTester:
 class VerificationOrchestrator:
     """Orchestrates verification testing across modes."""
 
-    def __init__(self, extractor: str = 'default'):
+    def __init__(self):
         self.logger = get_logger()
         self.passport_tester = PassportTester()
         self.bank_tester = BankStatementTester()
         self.pan_card_tester = PanCardTester()
-        self.extractor = extractor  # 'default' or 'spatial'
 
     async def run_full_mode(
         self,
@@ -1338,8 +1222,7 @@ class VerificationOrchestrator:
                 result = await self.bank_tester.test_bank_statement(
                     bank_path,
                     passport_name=None,  # Skip name cross-check in bank-only mode
-                    verbose=verbose,
-                    extractor=self.extractor
+                    verbose=verbose
                 )
                 result.user = user_folder.name
                 results.append(result)
@@ -2191,14 +2074,8 @@ Examples:
   # Passport-only across all users (auto-skips face matching)
   poetry run python scripts/test_verification.py --mode passport
 
-  # Bank statement-only with default extractor
+  # Bank statement-only
   poetry run python scripts/test_verification.py --mode bank
-
-  # Bank statement-only with spatial extractor
-  poetry run python scripts/test_verification.py --mode bank --extractor spatial
-
-  # Bank statement for specific user with spatial extractor
-  poetry run python scripts/test_verification.py --mode bank --user user_004 --extractor spatial
 
   # Auto mode with filename-based hints for specific user
   poetry run python scripts/test_verification.py --mode auto --user user_004
@@ -2259,14 +2136,6 @@ Examples:
     )
 
     parser.add_argument(
-        '--extractor', '-e',
-        type=str,
-        choices=['default', 'spatial'],
-        default='default',
-        help='Bank statement extractor: default (GLiNER-based) or spatial (geometry-based)'
-    )
-
-    parser.add_argument(
         '--reference-date',
         type=str,
         default=None,
@@ -2312,7 +2181,7 @@ Examples:
     # Create orchestrator and run appropriate mode
     # Using DocTR OCR engine for passport processing
     print(f"🔧 Using DocTR engine for passport processing")
-    orchestrator = VerificationOrchestrator(extractor=args.extractor)
+    orchestrator = VerificationOrchestrator()
 
     if args.mode == 'full':
         print(f"\n{'#'*80}")

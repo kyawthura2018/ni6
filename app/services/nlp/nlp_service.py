@@ -37,11 +37,19 @@ class NLPService:
             import spacy
             from pathlib import Path
 
-            # Try bundled model first, fallback to system-installed
+            # Try bundled model first (direct or nested wheel layout), fallback to system-installed
             bundled_path = Path(__file__).parent.parent.parent / "models" / "spacy" / "en_core_web_sm"
-            if bundled_path.exists():
-                self.nlp = spacy.load(str(bundled_path))
-                self.logger.info(f"spaCy NER loaded from bundled model: {bundled_path}")
+            load_path = None
+            if (bundled_path / "config.cfg").exists():
+                load_path = bundled_path
+            elif bundled_path.exists():
+                nested = sorted(bundled_path.glob("en_core_web_sm-*/config.cfg"))
+                if nested:
+                    load_path = nested[0].parent
+
+            if load_path is not None:
+                self.nlp = spacy.load(str(load_path))
+                self.logger.info(f"spaCy NER loaded from bundled model: {load_path}")
             else:
                 self.nlp = spacy.load("en_core_web_sm")
                 self.logger.info("spaCy NER loaded from system installation")

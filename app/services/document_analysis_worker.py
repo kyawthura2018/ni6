@@ -10,14 +10,9 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from app.dto.job_models import JobDatabaseRecord, JobStatus
 from app.services.job_manager import JobManager
 from app.core.logger import get_logger
-from app.services.pdf_analysis_service import PDFAnalysisService
-from app.services.image_validation_service import ImageValidationService
-from app.services.ela_service import ELAService
-from app.helper.exif_validator import ExifValidator
 from app.repositories.otp_repository import OTPRepository
 from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.document_submission_repository import DocumentSubmissionRepository
-from app.services.comprehensive_photoholmes_service import ComprehensivePhotoHolmesService
 from app.services.job_timing_service import get_job_timing_service
 from app.services.detailed_analysis_service import DetailedAnalysisService
 import os
@@ -55,11 +50,6 @@ class DocumentAnalysisWorker:
 
     def __init__(self, job_manager: JobManager, db_connection):
         self.job_manager = job_manager
-        # Create own connection if None provided
-        if db_connection is None:
-            from app.core.db.database import get_db_connection
-            db_connection = get_db_connection()
-        self.db_connection = db_connection
         self.logger = get_logger()
         self.running = False
         self.worker_thread = None
@@ -85,14 +75,6 @@ class DocumentAnalysisWorker:
             from app.repositories.user_key_repository import UserKeyRepository
             self.user_key_repository = UserKeyRepository()
 
-            # Initialize validators
-            self.exif_validator = ExifValidator()
-
-            # Initialize services
-            self.pdf_analysis_service = PDFAnalysisService()
-            self.image_validation_service = ImageValidationService()
-            self.ela_service = ELAService()
-
             # Use the shared comprehensive PhotoHolmes service (singleton)
             from app.services import comprehensive_photoholmes_service
             self.comprehensive_photoholmes_service = comprehensive_photoholmes_service
@@ -109,7 +91,6 @@ class DocumentAnalysisWorker:
             # Initialize sequential processing services (state derived from user_identity_index)
             from app.services.sequential_selfie_service import SequentialSelfieService
             from app.services.sequential_passport_service import SequentialPassportService
-            from app.services.sequential_id_card_service import SequentialIDCardService
             from app.services.sequential_bank_statement_service import SequentialBankStatementService
             from app.services.sequential_tax_statement_service import SequentialTaxStatementService
             from app.services.sequential_resume_service import SequentialResumeService
@@ -120,7 +101,6 @@ class DocumentAnalysisWorker:
                 otp_repository=self.otp_repository
             )
             self.sequential_passport_service = SequentialPassportService()
-            self.sequential_id_card_service = SequentialIDCardService()
             self.sequential_bank_statement_service = SequentialBankStatementService()
             self.sequential_tax_statement_service = SequentialTaxStatementService()
             self.sequential_resume_service = SequentialResumeService()

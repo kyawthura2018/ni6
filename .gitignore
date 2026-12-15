@@ -18,12 +18,15 @@ poetry.lock
 .vscode/
 .claude/
 .agent/
+.agents/
+.pytest_cache/
 
 # Deploy runtime files (should not be tracked)
 deploy/logs/
 deploy/pids.txt
 
 # Test data
+app/tests/test_images/
 scripts/test_data/
 scripts/test_reports/
 scripts/stress_runs/
@@ -56,3 +59,10 @@ schema/*.sql
 
 # Ignore .cache files
 .cache/
+app/.cache/
+
+# Backup files
+*.bak
+*.backup
+*.old
+*.orig

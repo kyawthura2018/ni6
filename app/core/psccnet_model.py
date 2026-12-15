@@ -121,20 +121,6 @@ class PSCCNetModel:
             return "cpu"
 
 
-# Legacy function wrappers for backward compatibility
-async def psccnet_init_model() -> None:
-    """Initialize PSCCNet model (async wrapper for backward compatibility)."""
-    # Initialization is now handled lazily by get_model()
-    pass
-
-async def psccnet_get_model() -> PSCCNet:
-    """Get PSCCNet model with GPU resource management."""
-    return await PSCCNetModel().get_model()
-
-async def psccnet_get_device() -> str:
-    """Get PSCCNet device information."""
-    return PSCCNetModel().get_device()
-
 # Synchronous wrappers for backward compatibility
 def psccnet_get_model_sync() -> PSCCNet:
     """Synchronous wrapper for get_model - creates PSCCNet model directly without async."""

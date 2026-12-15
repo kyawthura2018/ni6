@@ -22,21 +22,14 @@ from app.dto.video_selfie import (
     VideoMetadata,
 )
 from app.dto.verification_session import SequentialJobResponse
-from app.config.video_config import video_config
 from app.utils.video_utils import (
-    extract_frames,
     validate_video_format,
     get_video_metadata,
     VideoValidationError,
-    frame_to_rgb,
 )
 from app.helper.hand_gesture_detector import get_detector
-from app.helper.gesture_otp_extractor import GestureOTPExtractor
 from app.helper.extractors.selfie_otp_extractor import SelfieOTPExtractor
 from app.services.selfie_validation_service import SelfieValidationService
-from app.services.detailed_analysis_service import DetailedAnalysisService
-# from app.services.comprehensive_photoholmes_service import ComprehensivePhotoHolmesService  # DISABLED
-from app.services.otp_service import OTPService
 from app.repositories.otp_repository import OTPRepository
 from app.repositories.face_biometrics_repository import FaceBiometricsRepository
 from app.services.verification_state_service import VerificationStateService
@@ -78,10 +71,6 @@ class VideoSelfieService:
 
         self.state_service = VerificationStateService()
         self.validation_service = SelfieValidationService(self.otp_repository)
-        # Use the singleton otp_service from app.services (already properly initialized)
-        from app.services import otp_service
-        self.otp_service = otp_service
-        self.detailed_analysis = DetailedAnalysisService()
 
         # Initialize OTP broadcast service for HTTP-based inter-instance communication
         try:

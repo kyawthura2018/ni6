@@ -13,7 +13,6 @@ from deepface.commons import image_utils
 from deepface.modules import modeling, detection, preprocessing
 from deepface.models.FacialRecognition import FacialRecognition
 from deepface.modules.normalization import normalize_embedding_l2, normalize_embedding_minmax
-from deepface.modules.encryption import encrypt_embeddings
 from deepface.modules.exceptions import SpoofDetected
 from deepface.commons.logger import Logger
 
@@ -210,8 +209,6 @@ def represent(
     if l2_normalize:
         embeddings = normalize_embedding_l2(embeddings)
 
-    encrypted_embeddings = encrypt_embeddings(embeddings, cryptosystem)
-
     resp_objs_dict = defaultdict(list)
     for idy, batch_index in enumerate(batch_indexes):
         resp_obj = {
@@ -225,10 +222,6 @@ def represent(
 
         if return_face:
             resp_obj["face"] = batch_images_np[idy]
-        if cryptosystem is not None and encrypted_embeddings is not None:
-            resp_obj["encrypted_embedding"] = (
-                encrypted_embeddings if len(batch_images) == 1 else encrypted_embeddings[idy]
-            )
         resp_objs_dict[batch_index].append(resp_obj)
 
     resp_objs = [resp_objs_dict[idx] for idx in range(len(images))]

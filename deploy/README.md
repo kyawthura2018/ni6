@@ -80,20 +80,7 @@ Output includes:
 - Connection URLs
 - Management commands
 
-### 4. Test Client
-
-Run the test client to verify Shamir secret sharing:
-
-```bash
-./deploy/test-client.sh
-```
-
-This simulates:
-- Generating OTPs from each instance
-- Splitting a secret into 3 shares
-- Submitting each share to the corresponding instance
-
-### 5. Stop Instances
+### 4. Stop Instances
 
 Stop all running instances:
 
@@ -152,17 +139,6 @@ Displays detailed status of all instances.
 - Connection URLs
 - Management commands
 
-### `test-client.sh`
-
-Tests Shamir secret sharing with all 3 instances.
-
-**Test Flow:**
-1. Verify all instances are healthy
-2. Generate OTP from each instance
-3. Create test selfie with OTP
-4. Submit secret share to each instance
-5. Display results
-
 ## Directory Structure
 
 ```
@@ -172,7 +148,6 @@ deploy/
 ├── start-instances.sh           # Start all instances (env vars in CLI)
 ├── stop-instances.sh            # Stop all instances
 ├── status-instances.sh          # Check instance status
-├── test-client.sh               # Test client for Shamir sharing
 ├── instances/                   # Instance directories (generated)
 │   ├── instance_1/
 │   ├── instance_2/

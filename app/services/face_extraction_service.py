@@ -19,7 +19,6 @@ from app.core.logger import get_logger
 from app.utils.face_detection import FaceDetector
 from app.utils.model_thresholds import get_adaptive_model_threshold
 from app.utils.image_preprocessing import preprocess_for_face_detection
-from app.utils.deepface_compatibility import ensure_deepface_compatibility
 from app.config.verification_config import verification_settings
 
 # GPU-accelerated face detection backend for DeepFace

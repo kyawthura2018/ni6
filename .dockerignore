@@ -139,10 +139,9 @@ app/.cache/
 # Individual model directories (for reference - all covered by app/models/ above):
 # - app/deepface/.deepface/weights/ - DeepFace face detection models
 # - app/models/mediapipe/ - MediaPipe hand landmarker models
-# - app/models/nltk/ - NLTK data
 # - app/models/finbert/ - FinBERT financial sentiment model
 # - app/photoholmes/weights/ - PhotoHolmes forgery detection models
-# - app/spacy_models/ - spaCy NLP models
+# - app/models/spacy/ - spaCy NLP models
 # All copied separately in base Docker images to reduce layer size
 
 # IDE files
@@ -188,10 +187,8 @@ Thumbs.db
 !app/models/**/*
 
 # Deprecated / unused model weights (excluded after ! overrides above)
-app/models/gliner2/
-app/models/insightface/
 app/photoholmes/weights/catnet/
-app/photoholmes/weights/exif_as_language/wrapper_75_new.pth
+app/photoholmes/weights/exif_as_language/
 app/deepface/.deepface/weights/VGGFace2_DeepFace_weights_val-0.9034.h5
 app/deepface/.deepface/weights/VGGFace2_DeepFace_weights_val-0.9034.h5.zip
 app/deepface/.deepface/weights/arcface_weights.h5
@@ -217,10 +214,9 @@ app/deepface/scripts/
 
 # Model weights locations:
 # - app/deepface/.deepface/weights/ - DeepFace face detection models
-# - app/models/nltk/ - NLTK data
 # - app/models/finbert/ - FinBERT financial sentiment model
 # - app/photoholmes/weights/ - PhotoHolmes forgery detection models
-# - app/spacy_models/ - spaCy NLP models
+# - app/models/spacy/ - spaCy NLP models
 # All copied separately in base Docker images to reduce layer size
 
 # Development files that Poetry will handle

@@ -12,12 +12,14 @@ import unittest
 import sys
 import os
 import io
+import tempfile
 from pathlib import Path
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from PIL import Image
+from app.services.document_preprocessing_service import DocumentPreprocessingService
 
 # Import LLMService
 import importlib.util
@@ -36,8 +38,9 @@ class TestImagePreprocessing(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.llm_service = LLMService()
-        self.test_dir = Path(__file__).parent / "test_images"
-        self.test_dir.mkdir(exist_ok=True)
+        self.preprocessing_service = DocumentPreprocessingService()
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.test_dir = Path(self._tmp_dir.name)
 
         # Path to base Indian passport image
         self.base_image_path = Path(__file__).parent.parent / "reference_templates" / "passports" / "IN.png"
@@ -51,8 +54,13 @@ class TestImagePreprocessing(unittest.TestCase):
 
     def tearDown(self):
         """Clean up test fixtures."""
-        # Optional: Clean up generated test images
-        pass
+        self._tmp_dir.cleanup()
+
+    def _preprocess_and_prepare(self, image_bytes: bytes) -> bytes:
+        """Run token-aware downsizing via DocumentPreprocessingService followed by LLM format normalization."""
+        cropped, _ = self.preprocessing_service._crop_and_downsize(image_bytes, 'passport')
+        downsized_bytes = self.preprocessing_service._numpy_to_bytes(cropped)
+        return self.llm_service._ensure_token_budget(downsized_bytes)
 
     def _create_test_image(self, size=(800, 600)):
         """Create a synthetic test image for testing."""
@@ -358,8 +366,8 @@ class TestImagePreprocessing(unittest.TestCase):
         scaled_img_check = self._bytes_to_image(scaled_bytes)
         scaled_width, scaled_height = scaled_img_check.size
 
-        # Process through _ensure_token_budget
-        result = self.llm_service._ensure_token_budget(scaled_bytes)
+        # Process through preprocessing service + _ensure_token_budget
+        result = self._preprocess_and_prepare(scaled_bytes)
 
         # Verify output is valid
         result_img = self._bytes_to_image(result)
@@ -387,8 +395,8 @@ class TestImagePreprocessing(unittest.TestCase):
         scaled_img_check = self._bytes_to_image(scaled_bytes)
         scaled_width, scaled_height = scaled_img_check.size
 
-        # Process through _ensure_token_budget
-        result = self.llm_service._ensure_token_budget(scaled_bytes)
+        # Process through preprocessing service + _ensure_token_budget
+        result = self._preprocess_and_prepare(scaled_bytes)
 
         # Verify output is valid
         result_img = self._bytes_to_image(result)
@@ -422,8 +430,8 @@ class TestImagePreprocessing(unittest.TestCase):
         scaled_img_check = self._bytes_to_image(scaled_bytes)
         scaled_width, scaled_height = scaled_img_check.size
 
-        # Process through _ensure_token_budget
-        result = self.llm_service._ensure_token_budget(scaled_bytes)
+        # Process through preprocessing service + _ensure_token_budget
+        result = self._preprocess_and_prepare(scaled_bytes)
 
         # Verify output is valid
         result_img = self._bytes_to_image(result)
@@ -605,8 +613,8 @@ class TestImagePreprocessing(unittest.TestCase):
         large_img = self.base_image.resize((3000, 2000), Image.LANCZOS)
         large_bytes = self._image_to_bytes(large_img, 'JPEG', quality=95)
 
-        # Process through _ensure_token_budget
-        result = self.llm_service._ensure_token_budget(large_bytes)
+        # Process through preprocessing service + _ensure_token_budget
+        result = self._preprocess_and_prepare(large_bytes)
 
         # Verify output dimensions
         result_img = self._bytes_to_image(result)
@@ -631,8 +639,12 @@ class TestImagePreprocessingIntegration(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.llm_service = LLMService()
-        self.test_dir = Path(__file__).parent / "test_images"
-        self.test_dir.mkdir(exist_ok=True)
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.test_dir = Path(self._tmp_dir.name)
+
+    def tearDown(self):
+        """Clean up test fixtures."""
+        self._tmp_dir.cleanup()
 
     def test_cmyk_to_rgb_workflow(self):
         """Test complete CMYK to RGB conversion workflow."""

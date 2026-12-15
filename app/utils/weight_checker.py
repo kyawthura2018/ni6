@@ -32,11 +32,6 @@ class PhotoHolmesWeightChecker:
             "files": ["VIT_weights.pth", "HRNet_weights.pth"],
             "min_size_mb": 400,  # ~452MB total
             "path": "app/photoholmes/weights/focal"
-        },
-        "exif_as_language": {
-            "files": ["weights.pth"],
-            "min_size_mb": 300,  # ~349MB
-            "path": "app/photoholmes/weights/exif_as_language"
         }
     }
 

@@ -3,7 +3,7 @@ Service to transform PhotoHolmes results into detailed, research-backed analysis
 with clear explanations for each forgery detection method.
 """
 from typing import List, Dict, Any, Optional
-from app.dto.detailed_forgery_results import DetailedCheckResult, DetailedPhotoHolmesResults, DetailedForgeryResponse
+from app.dto.detailed_forgery_results import DetailedCheckResult, DetailedPhotoHolmesResults
 from app.dto import PhotoHolmesResults
 from app.core.logger import get_logger
 
@@ -58,17 +58,6 @@ class DetailedAnalysisService:
                     'low': 'PRNU patterns consistent with authentic camera capture',
                     'medium': 'Minor PRNU inconsistencies detected in some regions',
                     'high': 'Clear PRNU pattern anomalies indicating digital manipulation'
-                }
-            },
-            'exif_as_language': {
-                'name': 'EXIF As Language',
-                'research_threshold': 0.35,
-                'research_paper': 'Huh et al. "EXIF As Language: Learning Cross-Modal Representations" (ICCV 2021)',
-                'methodology': 'Analyzes EXIF metadata for inconsistencies between image content and metadata',
-                'analysis_templates': {
-                    'low': 'EXIF metadata appears consistent with image content',
-                    'medium': 'Minor inconsistencies between EXIF data and image characteristics',
-                    'high': 'Significant EXIF metadata anomalies suggesting manipulation'
                 }
             },
             'focal': {
@@ -151,7 +140,6 @@ class DetailedAnalysisService:
             ('adaptive', 'tampered_ratio'),
             ('noisesniffer', 'noise_confidence_score'),
             ('psccnet', 'psccnet_confidence_score'),
-            ('exif_as_language', 'exif_confidence_score'),
             ('focal', 'focal_confidence_score'),
             ('splicebuster', 'splicebuster_confidence_score'),
             ('trufor', 'trufor_confidence_score'),
@@ -190,46 +178,4 @@ class DetailedAnalysisService:
             overall_forgery_probability=overall_probability,
             processing_summary=processing_summary,
             research_sources=research_sources
-        )
-
-    def create_detailed_response(self,
-                              photoholmes_results: PhotoHolmesResults,
-                              ai_generated_data: Dict[str, Any],
-                              photoshopped_data: Dict[str, Any],
-                              extracted_data: Optional[dict] = None) -> DetailedForgeryResponse:
-        """Create comprehensive detailed response"""
-
-        # Transform PhotoHolmes results
-        detailed_photoholmes = self.transform_photoholmes_results(photoholmes_results)
-
-        # Determine overall confidence level
-        detection_rate = detailed_photoholmes.checks_with_detections / detailed_photoholmes.total_checks_run
-        if detection_rate == 0:
-            confidence_level = "High (Authentic)"
-            recommendation = "Image appears authentic based on comprehensive forensic analysis. No significant manipulation detected."
-        elif detection_rate <= 0.3:
-            confidence_level = "Medium (Likely Authentic)"
-            recommendation = "Image likely authentic with minor possible edits. Further review recommended for critical applications."
-        elif detection_rate <= 0.7:
-            confidence_level = "Medium (Possible Manipulation)"
-            recommendation = "Evidence of possible manipulation detected. Recommend manual review and additional verification."
-        else:
-            confidence_level = "High (Likely Forged)"
-            recommendation = "Strong evidence of digital manipulation detected. Image should not be trusted without verification."
-
-        # Create analysis summary
-        analysis_summary = f"""
-        Comprehensive forensic analysis completed using {detailed_photoholmes.total_checks_run} different detection methods.
-        {detailed_photoholmes.checks_with_detections} methods detected potential issues ({detection_rate:.1%} detection rate).
-        {detailed_photoholmes.processing_summary}
-        """
-
-        return DetailedForgeryResponse(
-            ai_generated=ai_generated_data,
-            photoshopped=photoshopped_data,
-            extracted_data=extracted_data,
-            detailed_photoholmes_results=detailed_photoholmes,
-            analysis_summary=analysis_summary.strip(),
-            recommendation=recommendation,
-            confidence_level=confidence_level
         )

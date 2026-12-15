@@ -81,17 +81,6 @@ class LLMSettings(BaseSettings):
         description="Read timeout for Ollama vision API calls in seconds (adjust based on testing)"
     )
 
-    # Prompt Generation Settings
-    prompt_examples_count: int = Field(
-        4,
-        description="Number of examples to request in generated prompts"
-    )
-
-    default_threshold: float = Field(
-        0.3,
-        description="Default confidence threshold for GLiNER2 extraction"
-    )
-
     # Retry Configuration
     max_retries: int = Field(
         3,
@@ -101,27 +90,6 @@ class LLMSettings(BaseSettings):
     retry_delay: float = Field(
         1.0,
         description="Delay between retries in seconds"
-    )
-
-    # Prompt Refinement Settings
-    max_prompt_refinement_retries: int = Field(
-        3,
-        description="Maximum number of retry attempts for prompt refinement"
-    )
-
-    prompt_refinement_temperature: float = Field(
-        0.3,
-        description="Sampling temperature for prompt refinement (lower for more deterministic output)"
-    )
-
-    prompt_refinement_max_tokens: int = Field(
-        3000,
-        description="Maximum tokens in refinement response"
-    )
-
-    save_refined_prompts_to_db: bool = Field(
-        True,
-        description="Save successfully refined prompts to database"
     )
 
     # Spatial Layout Analysis Settings

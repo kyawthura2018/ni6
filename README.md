@@ -371,7 +371,6 @@ NI6 requires the following infrastructure components:
 
 - **Poetry** (Python dependency management)
 - **MariaDB** (MySQL-compatible database for each instance)
-- **RethinkDB** (Real-time database for cross-instance OTP synchronization)
 - **Python 3.10+** with GPU support (CUDA/ROCm/Metal optional but recommended)
 
 ### Installation
@@ -385,14 +384,13 @@ cd ni6
 poetry install
 
 # Download model weights (required for forgery detection & face recognition)
-python scripts/download_model_weights.py
+./scripts/download_model_weights.sh
 
 # Copy environment configuration
 cp deploy/.env.example deploy/.env
 
 # Edit deploy/.env with your database credentials
 # Required: MariaDB host, port, user, password
-# Required: RethinkDB host, port, database
 ```
 
 ### Database Setup
@@ -402,7 +400,7 @@ cp deploy/.env.example deploy/.env
 ./deploy/setup-database.sh
 ```
 
-This script creates 3 separate databases (`osint_db1`, `osint_db2`, `osint_db3`) and sets up RethinkDB for OTP synchronization.
+This script creates 3 separate databases (`osint_db1`, `osint_db2`, `osint_db3`) and loads their schemas.
 
 ### Starting the Services
 
@@ -418,8 +416,7 @@ This script creates 3 separate databases (`osint_db1`, `osint_db2`, `osint_db3`)
 | `./deploy/start-instances.sh` | Starts 3 NI6 instances on ports 12410-12412. Each instance gets its own database and unique SEED for cryptographic operations. |
 | `./deploy/stop-instances.sh` | Gracefully stops all running instances and frees up ports. |
 | `./deploy/status-instances.sh` | Shows status of all instances (running/healthy), PIDs, log locations, and recent log entries. |
-| `./deploy/setup-database.sh` | Initializes MariaDB databases (3 separate DBs) and RethinkDB tables. Run this before first startup. |
-| `./deploy/test-client.sh` | Basic connectivity testing script (note: uses deprecated endpoints, needs update for ECDSA signature support). |
+| `./deploy/setup-database.sh` | Initializes MariaDB databases (3 separate DBs). Run this before first startup. |
 
 ### Viewing Logs
 

@@ -8,7 +8,6 @@ from app.dto.delete_user_presence import (
     DeletePresenceResponse
 )
 from app.services.user_deletion_service import UserDeletionService
-from app.core import get_db_connection
 from app.core.logger import get_logger
 
 

@@ -70,7 +70,6 @@ COPY app/deepface/.deepface/weights/vgg_face_weights.h5 \
      /app/app/deepface/.deepface/weights/
 COPY app/photoholmes/weights/ /app/app/photoholmes/weights/
 COPY app/models/spacy/ /app/app/models/spacy/
-COPY app/models/nltk/ /app/app/models/nltk/
 COPY app/models/finbert/ /app/app/models/finbert/
 COPY app/models/mediapipe/ /app/app/models/mediapipe/
 COPY app/models/doctr/ /app/app/models/doctr/

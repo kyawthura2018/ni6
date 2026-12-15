@@ -7,15 +7,12 @@ import json
 import base64
 import time
 from app.dto.job_models import (
-    JobRequest, JobSubmissionResponse, JobStatusResponse,
-    JobStatus, JobInfo, SignedJobRequest, SignatureData,
-    JobDatabaseRecord
+    JobSubmissionResponse,
+    JobStatus, SignedJobRequest,
 )
 from app.dto import SignedVerificationRequest
-# VerificationStep enum no longer used - state derived from user_identity_index data
 from app.services.job_manager import JobManager
 from app.services.document_analysis_worker import DocumentAnalysisWorker
-from app.core import get_db_connection
 from app.core.key.secp256k1 import KeyPair
 from app.config.instance_config import instance_config
 from app.utils.exception_handler import HTTPExceptionHelper

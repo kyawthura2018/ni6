@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from PIL import Image
 
 from app.utils import ModelSummary
-from app.services.batch_processing_service import get_batch_processing_service
 from app.config.photoholmes_config import photoholmes_settings
 
 from app.dto import (
@@ -18,8 +17,6 @@ from app.dto import (
     AdaptiveMethodData,
     NoiseSnifferData,
     PsccnetMethodData,
-    CatnetMethodData,
-    # ExifAsLanguageData,  # Temporarily disabled due to transformers version conflicts
     FocalMethodData,
     SplicebusterMethodData,
     TruforMethodData,
@@ -32,8 +29,6 @@ from app.core.forgery_photoshop.forgery.dq_method import DQMethod
 from app.core.forgery_photoshop.forgery.adaptive_method import AdaptiveMethod
 from app.core.forgery_photoshop.photoshopped.noisesniffer_method import NoiseSnifferMethod
 from app.core.forgery_photoshop.photoshopped.psccnet_method import PsccnetMethod
-# from app.core.forgery_photoshop.photoshopped.imdlbenco_catnet_method import IMDLBenCoCatnetMethod  # Disabled per user request
-# from app.core.forgery_photoshop.photoshopped.exif_as_language_method import ExifAsLanguageMethod  # Temporarily disabled due to transformers version conflicts
 from app.core.forgery_photoshop.photoshopped.focal_method import FocalMethod  # Enabled despite ml_dtypes compatibility issue
 from app.core.forgery_photoshop.photoshopped.splicebuster_method import SplicebusterMethod  # Enabled - onnxruntime dependency resolved
 from app.core.forgery_photoshop.photoshopped.trufor_method import TruforMethod  # Enabled - onnxruntime dependency resolved
@@ -81,9 +76,6 @@ class ComprehensivePhotoHolmesService:
         # Initialize shared EXIF extractor
         self.exif_extractor = get_shared_exif_extractor()
 
-        # Store document type context for potential future use
-        self.current_document_type = None
-
         # Initialize framework-specific memory locks for granular concurrent processing
         # Note: Locks created lazily to avoid event loop binding issues
         self._framework_locks = None
@@ -100,12 +92,7 @@ class ComprehensivePhotoHolmesService:
             'splicebuster': 'pytorch',  # Fixed: was incorrectly marked as 'onnx'
             'trufor': 'pytorch',        # Fixed: was incorrectly marked as 'onnx'
             'zero': 'pytorch',          # Fixed: was incorrectly marked as 'onnx'
-            'exif_as_language': 'pytorch'
         }
-
-        # Initialize batch processing service for GPU optimization
-        self.batch_service = get_batch_processing_service()
-        self.logger.info("Batch processing service initialized for dynamic GPU optimization")
 
         self.logger.info(f"Device detected: {self.device_caps.get_capability_summary()}")
         self.logger.info(f"Model recommendations: {self.recommendations}")
@@ -192,9 +179,6 @@ class ComprehensivePhotoHolmesService:
 
             # Tier 5: Optional ZERO method (if enabled)
             *([('zero', 'ZERO', lambda: ZeroMethod(), 'optional')] if self.enable_zero_method else []),
-
-            # Tier 6: EXIF method (temporarily disabled)
-            # ('exif_as_language', 'EXIF As Language', lambda: ExifAsLanguageMethod(), 'disabled'),
         ]
 
         successful_loads = 0
@@ -280,7 +264,7 @@ class ComprehensivePhotoHolmesService:
         self.logger.info(f"Comprehensive PhotoHolmes Service initialized with {len(enabled_methods)} methods: {enabled_methods}")
 
         # Log disabled methods with reasons
-        all_possible_methods = ['dq', 'adaptive', 'noisesniffer', 'psccnet',  # 'exif_as_language',
+        all_possible_methods = ['dq', 'adaptive', 'noisesniffer', 'psccnet',
                                'focal', 'splicebuster', 'trufor', 'zero']
         disabled_methods = [m for m in all_possible_methods if m not in enabled_methods]
         if disabled_methods:
@@ -449,11 +433,7 @@ class ComprehensivePhotoHolmesService:
             ('trufor', 'TruFor', 'trufor_method'),
             # Conditionally include ZERO method based on performance flag
             *([('zero', 'ZERO', 'zero_method')] if self.enable_zero_method else []),
-            # EXIF and Focal methods enabled despite ml_dtypes compatibility issues
-            # ('exif_as_language', 'EXIF As Language', 'exif_as_language_method'),  # Temporarily disabled due to transformers version conflicts
             ('focal', 'FOCAL', 'focal_method'),  # Enabled despite ml_dtypes compatibility issue
-            # IMDLBenCo CAT-Net disabled per user request due to performance issues
-            # ('catnet', 'IMDLBenCo CAT-Net', 'imdlbenco_catnet_method'),
         ]
 
         successful_methods = 0
@@ -623,10 +603,6 @@ class ComprehensivePhotoHolmesService:
                     results.psccnet = result
                     all_scores.append(result.psccnet_confidence_score)
 
-                # elif key == 'exif_as_language' and isinstance(result, ExifAsLanguageData):
-                #     results.exif_as_language = result
-                #     all_scores.append(result.exif_confidence_score)
-
                 elif key == 'focal' and isinstance(result, FocalMethodData):
                     results.focal = result
                     all_scores.append(result.focal_confidence_score)
@@ -720,11 +696,9 @@ class ComprehensivePhotoHolmesService:
                 timeout = 10  # Timed out tests don't count towards forgery threshold
 
                 # Create method execution with arguments
-                # DQ and EXIF methods need raw bytes (for DCT/EXIF extraction)
+                # DQ needs raw bytes for DCT extraction
                 # Other methods can use the pre-decoded shared image for efficiency
-                if key == 'exif_as_language' and shared_exif_data:
-                    method_execution = method_func(image_bytes, shared_exif_data)
-                elif key == 'dq':
+                if key == 'dq':
                     # DQ needs raw JPEG bytes for DCT coefficient extraction
                     method_execution = method_func(image_bytes)
                 elif shared_image_np is not None:
@@ -755,10 +729,6 @@ class ComprehensivePhotoHolmesService:
                     score = result.noise_confidence_score
                 elif hasattr(result, 'psccnet_confidence_score'):
                     score = result.psccnet_confidence_score
-                elif hasattr(result, 'catnet_confidence_score'):
-                    score = result.catnet_confidence_score
-                elif hasattr(result, 'exif_confidence_score'):
-                    score = result.exif_confidence_score
                 elif hasattr(result, 'focal_confidence_score'):
                     score = result.focal_confidence_score
                 elif hasattr(result, 'splicebuster_confidence_score'):
@@ -809,8 +779,6 @@ class ComprehensivePhotoHolmesService:
             summary['method_scores']['NoiseSniffer'] = results.noisesniffer.noise_confidence_score
         if results.psccnet:
             summary['method_scores']['PSCCNet'] = results.psccnet.psccnet_confidence_score
-        # if results.exif_as_language:
-        #     summary['method_scores']['EXIF'] = results.exif_as_language.exif_confidence_score
         if results.focal:
             summary['method_scores']['FOCAL'] = results.focal.focal_confidence_score
         if results.splicebuster:
@@ -819,9 +787,6 @@ class ComprehensivePhotoHolmesService:
             summary['method_scores']['TruFor'] = results.trufor.trufor_confidence_score
         if results.zero:
             summary['method_scores']['ZERO'] = results.zero.zero_confidence_score
-        # IMDLBenCo CAT-Net disabled per user request
-        # if results.catnet:
-        #     summary['method_scores']['IMDLBenCo CAT-Net'] = results.catnet.catnet_confidence_score
 
         return summary
 

@@ -144,51 +144,6 @@ def verify_photoholmes_weights_on_startup(auto_download: bool = True) -> bool:
         return False
 
 
-def check_spacy_model() -> Dict[str, any]:
-    """
-    Verify bundled spaCy model exists and is valid.
-
-    Returns:
-        Dictionary with spaCy model status
-    """
-    from pathlib import Path
-
-    spacy_model_path = Path("app/spacy_models/en_core_web_sm")
-
-    if not spacy_model_path.exists():
-        return {
-            'name': 'spaCy en_core_web_sm',
-            'status': 'MISSING',
-            'path': str(spacy_model_path),
-            'size_mb': 0,
-            'message': 'Run: python scripts/download_spacy_model.py'
-        }
-
-    # Calculate size
-    size_mb = sum(
-        f.stat().st_size for f in spacy_model_path.rglob('*') if f.is_file()
-    ) / 1024 / 1024
-
-    # Verify model can load
-    try:
-        import spacy
-        nlp = spacy.load(str(spacy_model_path))
-        return {
-            'name': 'spaCy en_core_web_sm',
-            'status': 'OK',
-            'path': str(spacy_model_path),
-            'size_mb': round(size_mb, 1),
-            'version': nlp.meta.get('version', 'unknown')
-        }
-    except Exception as e:
-        return {
-            'name': 'spaCy en_core_web_sm',
-            'status': f'ERROR: {e}',
-            'path': str(spacy_model_path),
-            'size_mb': round(size_mb, 1)
-        }
-
-
 if __name__ == "__main__":
     # Standalone execution for testing
     print("PhotoHolmes Weight Verification")

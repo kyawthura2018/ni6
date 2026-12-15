@@ -15,7 +15,6 @@
 #   --doctr            DocTR document text recognition
 #   --huggingface      FinBERT sentiment model
 #   --mediapipe        MediaPipe hand gesture detector
-#   --nltk             NLTK sentiment lexicon
 #   --photoholmes      PhotoHolmes forgery detection
 #   --spacy            spaCy language models
 
@@ -34,7 +33,6 @@ DEEPFACE_TARGET="${APP_DIR}/deepface/.deepface/weights"
 DOCTR_TARGET="${APP_DIR}/models/doctr/models"
 FINBERT_TARGET="${APP_DIR}/models/finbert"
 MEDIAPIPE_TARGET="${APP_DIR}/models/mediapipe"
-NLTK_TARGET="${APP_DIR}/models/nltk"
 PHOTOHOLMES_TARGET="${APP_DIR}/photoholmes/weights"
 SPACY_TARGET="${APP_DIR}/models/spacy"
 
@@ -563,63 +561,6 @@ download_mediapipe() {
 }
 
 # ============================================================================
-# NLTK Download
-# ============================================================================
-
-download_nltk() {
-    log_section "NLTK"
-
-    local nltk_sentiment_dir="${NLTK_TARGET}/sentiment"
-
-    # Check if vader_lexicon.txt exists and is valid (non-empty)
-    if ! $FORCE && check_file_exists_and_valid "$nltk_sentiment_dir/vader_lexicon.txt"; then
-        log_info "Already exists at ${nltk_sentiment_dir#$PROJECT_ROOT/} (skipped)"
-        return 0
-    fi
-
-    if [ "$DRY_RUN" = "true" ]; then
-        log_info "Would download NLTK data to ${NLTK_TARGET#$PROJECT_ROOT/}"
-        return 0
-    fi
-
-    mkdir -p "$NLTK_TARGET"
-    local tmp_dir=$(mktemp -d)
-
-    log_info "Downloading NLTK VADER lexicon..."
-
-    if download_file "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/sentiment/vader_lexicon.zip" \
-            "$tmp_dir/vader_lexicon.zip" "true"; then
-        if extract_zip "$tmp_dir/vader_lexicon.zip" "$NLTK_TARGET"; then
-            # CRITICAL FIX: Move vader_lexicon/ to sentiment/ for NLTK compatibility
-            # ZIP extracts to vader_lexicon/ but code expects sentiment/vader_lexicon.txt
-            if [ -d "${NLTK_TARGET}/vader_lexicon" ] && [ ! -d "$nltk_sentiment_dir" ]; then
-                mv "${NLTK_TARGET}/vader_lexicon" "$nltk_sentiment_dir"
-                log_info "  Moved vader_lexicon/ to sentiment/ for NLTK compatibility"
-            fi
-            # Verify final location
-            if check_file_exists_and_valid "$nltk_sentiment_dir/vader_lexicon.txt"; then
-                rm -rf "$tmp_dir"
-                file_count=$(find "$NLTK_TARGET" -type f | wc -l)
-                log_success "Downloaded $file_count file(s)"
-                return 0
-            else
-                rm -rf "$tmp_dir"
-                log_error "  vader_lexicon.txt not found at $nltk_sentiment_dir/"
-                return 1
-            fi
-        else
-            rm -rf "$tmp_dir"
-            log_error "Failed to extract NLTK data"
-            return 1
-        fi
-    else
-        rm -rf "$tmp_dir"
-        log_error "Failed to download NLTK data"
-        return 1
-    fi
-}
-
-# ============================================================================
 # PhotoHolmes Download
 # ============================================================================
 
@@ -629,7 +570,6 @@ download_photoholmes() {
     if [ "$DRY_RUN" = "true" ]; then
         log_info "Would download PhotoHolmes weights to ${PHOTOHOLMES_TARGET#$PROJECT_ROOT/}:"
         echo "  - AdaptiveCFANet (raw GitHub)"
-        echo "  - EXIF as Language (Google Drive - pruned to weights.pth)"
         echo "  - FOCAL (Google Drive - 2 files)"
         echo "  - TruFor (direct URL)"
         echo "  - PSCCNet (direct URL)"
@@ -638,7 +578,7 @@ download_photoholmes() {
 
     mkdir -p "$PHOTOHOLMES_TARGET"
     local success_count=0
-    local total_methods=5  # AdaptiveCFANet, EXIF, FOCAL, PSCCNet, TruFor
+    local total_methods=4  # AdaptiveCFANet, FOCAL, TruFor, PSCCNet
 
     log_info "Downloading PhotoHolmes weights..."
 
@@ -649,11 +589,11 @@ download_photoholmes() {
     local adaptive_cfa_target="${adaptive_cfa_dir}/weights.pth"
 
     if check_file_exists_and_valid "$adaptive_cfa_target"; then
-        log_info "  [1/5] AdaptiveCFANet already exists (skipped)"
+        log_info "  [1/4] AdaptiveCFANet already exists (skipped)"
         success_count=$((success_count + 1))
     else
         mkdir -p "$adaptive_cfa_dir"
-        log_info "  [1/5] Downloading AdaptiveCFANet..."
+        log_info "  [1/4] Downloading AdaptiveCFANet..."
 
         # Download to temp file first, then move if valid (non-empty)
         local tmp_file=$(mktemp).pt
@@ -664,144 +604,19 @@ download_photoholmes() {
             if [ "$downloaded_size" -gt 0 ]; then
                 mv "$tmp_file" "$adaptive_cfa_target"
                 success_count=$((success_count + 1))
-                log_success "  [1/5] Downloaded AdaptiveCFANet ($(format_size "$downloaded_size"))"
+                log_success "  [1/4] Downloaded AdaptiveCFANet ($(format_size "$downloaded_size"))"
             else
                 rm -f "$tmp_file"
-                log_error "  [1/5] Downloaded file is empty"
+                log_error "  [1/4] Downloaded file is empty"
             fi
         else
             rm -f "$tmp_file"
-            log_error "  [1/5] Failed to download AdaptiveCFANet"
+            log_error "  [1/4] Failed to download AdaptiveCFANet"
         fi
     fi
 
     # ========================================================================
-    # 2. EXIF as Language - Google Drive (needs pruning)
-    # ========================================================================
-    local exif_dir="${PHOTOHOLMES_TARGET}/exif_as_language"
-    mkdir -p "$exif_dir"
-
-    local exif_original="${exif_dir}/wrapper_75_new.pth"
-    local exif_pruned="${exif_dir}/weights.pth"
-    local prune_python="$(command -v python3 || command -v python)"
-
-    if check_file_exists_and_valid "$exif_pruned"; then
-        rm -f "$exif_original"
-        log_info "  [2/5] EXIF as Language already exists (skipped)"
-        success_count=$((success_count + 1))
-    elif check_file_exists_and_valid "$exif_original"; then
-        log_info "  [2/5] EXIF as Language weights downloaded but need pruning..."
-        if [ "$DRY_RUN" = "true" ]; then
-            log_info "  [2/5] Would prune weights..."
-            success_count=$((success_count + 1))
-        elif [ -z "$prune_python" ]; then
-            log_error "  [2/5] Python not found - cannot prune weights"
-        else
-            # Ensure torch is available for pruning
-            local torch_ready=true
-            if ! "$prune_python" -c "import torch" 2>/dev/null; then
-                log_info "  [2/5] PyTorch not found, installing..."
-                if "$prune_python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu >/dev/null 2>&1 || \
-                   "$prune_python" -m pip install torch >/dev/null 2>&1; then
-                    log_info "  [2/5] PyTorch installed successfully"
-                else
-                    torch_ready=false
-                    log_error "  [2/5] Failed to install PyTorch - cannot prune weights"
-                    log_error "  [2/5] Try: pip install torch"
-                    log_error "  [2/5] Or copy weights.pth from another machine"
-                fi
-            fi
-
-            if [ "$torch_ready" = true ]; then
-                log_info "  [2/5] Pruning weights..."
-                # Import directly to avoid package __init__ issues
-                if (cd "$exif_dir" && "$prune_python" -c "
-import sys
-import importlib.util
-spec = importlib.util.spec_from_file_location('prune_module', '$PROJECT_ROOT/app/photoholmes/methods/exif_as_language/prune_original_weights.py')
-prune_module = importlib.util.module_from_spec(spec)
-sys.modules['prune_module'] = prune_module
-spec.loader.exec_module(prune_module)
-prune_module.prune_original_weights('wrapper_75_new.pth', 'weights.pth')
-print('✓ Weights pruned successfully')
-" 2>&1); then
-                    if [ -f "$exif_pruned" ]; then
-                        rm -f "$exif_original"
-                        log_success "  [2/5] Pruned EXIF as Language weights"
-                        success_count=$((success_count + 1))
-                    else
-                        log_error "  [2/5] Pruning failed - weights.pth not created"
-                    fi
-                else
-                    log_error "  [2/5] Pruning failed - Run manually"
-                fi
-            fi
-        fi
-    else
-        log_info "  [2/5] Downloading EXIF as Language..."
-        if command -v gdown >/dev/null 2>&1; then
-            local tmp_file=$(mktemp).pth
-            if gdown -q --id "17MW-fZRRQQ8dSRv52X_9DmcmdQD7TmHZ" -O "$tmp_file" 2>/dev/null; then
-                local downloaded_size=$(get_file_size "$tmp_file")
-                if [ "$downloaded_size" -gt 0 ]; then
-                    mv "$tmp_file" "$exif_original"
-                    log_success "  [2/5] Downloaded EXIF as Language ($(format_size "$downloaded_size"))"
-                    # Prune the weights to create weights.pth
-                    local torch_ready=true
-                    if [ -z "$prune_python" ]; then
-                        torch_ready=false
-                        log_error "  [2/5] Python not found - cannot prune weights"
-                    elif ! "$prune_python" -c "import torch" 2>/dev/null; then
-                        log_info "  [2/5] PyTorch not found, installing..."
-                        if "$prune_python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu >/dev/null 2>&1 || \
-                           "$prune_python" -m pip install torch >/dev/null 2>&1; then
-                            log_info "  [2/5] PyTorch installed successfully"
-                        else
-                            torch_ready=false
-                            log_error "  [2/5] Failed to install PyTorch - cannot prune weights"
-                            log_error "  [2/5] Try: pip install torch"
-                            log_error "  [2/5] Or copy weights.pth from another machine"
-                        fi
-                    fi
-
-                    if [ "$torch_ready" = true ]; then
-                        log_info "  [2/5] Pruning weights..."
-                        # Import directly to avoid package __init__ issues
-                        if (cd "$exif_dir" && "$prune_python" -c "
-import sys
-import importlib.util
-spec = importlib.util.spec_from_file_location('prune_module', '$PROJECT_ROOT/app/photoholmes/methods/exif_as_language/prune_original_weights.py')
-prune_module = importlib.util.module_from_spec(spec)
-sys.modules['prune_module'] = prune_module
-spec.loader.exec_module(prune_module)
-prune_module.prune_original_weights('wrapper_75_new.pth', 'weights.pth')
-print('✓ Weights pruned successfully')
-" 2>&1); then
-                            if [ -f "$exif_pruned" ]; then
-                                rm -f "$exif_original"
-                                log_success "  [2/5] Pruned EXIF as Language weights"
-                                success_count=$((success_count + 1))
-                            else
-                                log_error "  [2/5] Pruning failed - weights.pth not created"
-                            fi
-                        else
-                            log_error "  [2/5] Pruning failed - Run manually"
-                        fi
-                    fi
-                else
-                    rm -f "$tmp_file"
-                    log_error "  [2/5] Downloaded file is empty"
-                fi
-            else
-                log_error "  [2/5] Failed to download EXIF as Language"
-            fi
-        else
-            log_error "  [2/5] gdown not found - install with: pip install gdown"
-        fi
-    fi
-
-    # ========================================================================
-    # 3. FOCAL - Google Drive (2 files: ViT and HRNet)
+    # 2. FOCAL - Google Drive (2 files: ViT and HRNet)
     # ========================================================================
     local focal_dir="${PHOTOHOLMES_TARGET}/focal"
     mkdir -p "$focal_dir"
@@ -810,27 +625,27 @@ print('✓ Weights pruned successfully')
     local focal_vit_target="${focal_dir}/VIT_weights.pth"
     local focal_vit_valid=false
     if check_file_exists_and_valid "$focal_vit_target"; then
-        log_info "  [3a/5] FOCAL ViT already exists (skipped)"
+        log_info "  [2a/4] FOCAL ViT already exists (skipped)"
         focal_vit_valid=true
     else
-        log_info "  [3a/5] Downloading FOCAL ViT..."
+        log_info "  [2a/4] Downloading FOCAL ViT..."
         if command -v gdown >/dev/null 2>&1; then
             local tmp_file=$(mktemp).pth
             if gdown -q --id "1GQMU8FHwi2K3XkkHhe71bt-RQvuA2VQ4" -O "$tmp_file" 2>/dev/null; then
                 local downloaded_size=$(get_file_size "$tmp_file")
                 if [ "$downloaded_size" -gt 0 ]; then
                     mv "$tmp_file" "$focal_vit_target"
-                    log_success "  [3a/5] Downloaded FOCAL ViT ($(format_size "$downloaded_size"))"
+                    log_success "  [2a/4] Downloaded FOCAL ViT ($(format_size "$downloaded_size"))"
                     focal_vit_valid=true
                 else
                     rm -f "$tmp_file"
-                    log_error "  [3a/5] Downloaded file is empty"
+                    log_error "  [2a/4] Downloaded file is empty"
                 fi
             else
-                log_error "  [3a/5] Failed to download FOCAL ViT"
+                log_error "  [2a/4] Failed to download FOCAL ViT"
             fi
         else
-            log_error "  [3a/5] gdown not found - install with: pip install gdown"
+            log_error "  [2a/4] gdown not found - install with: pip install gdown"
         fi
     fi
 
@@ -838,27 +653,27 @@ print('✓ Weights pruned successfully')
     local focal_hrnet_target="${focal_dir}/HRNet_weights.pth"
     local focal_hrnet_valid=false
     if check_file_exists_and_valid "$focal_hrnet_target"; then
-        log_info "  [3b/5] FOCAL HRNet already exists (skipped)"
+        log_info "  [2b/4] FOCAL HRNet already exists (skipped)"
         focal_hrnet_valid=true
     else
-        log_info "  [3b/5] Downloading FOCAL HRNet..."
+        log_info "  [2b/4] Downloading FOCAL HRNet..."
         if command -v gdown >/dev/null 2>&1; then
             local tmp_file=$(mktemp).pth
             if gdown -q --id "1O_iyg5Tg_iZ5u_yGcU_MhKVH-c6MIpdR" -O "$tmp_file" 2>/dev/null; then
                 local downloaded_size=$(get_file_size "$tmp_file")
                 if [ "$downloaded_size" -gt 0 ]; then
                     mv "$tmp_file" "$focal_hrnet_target"
-                    log_success "  [3b/5] Downloaded FOCAL HRNet ($(format_size "$downloaded_size"))"
+                    log_success "  [2b/4] Downloaded FOCAL HRNet ($(format_size "$downloaded_size"))"
                     focal_hrnet_valid=true
                 else
                     rm -f "$tmp_file"
-                    log_error "  [3b/5] Downloaded file is empty"
+                    log_error "  [2b/4] Downloaded file is empty"
                 fi
             else
-                log_error "  [3b/5] Failed to download FOCAL HRNet"
+                log_error "  [2b/4] Failed to download FOCAL HRNet"
             fi
         else
-            log_error "  [3b/5] gdown not found - install with: pip install gdown"
+            log_error "  [2b/4] gdown not found - install with: pip install gdown"
         fi
     fi
 
@@ -868,16 +683,16 @@ print('✓ Weights pruned successfully')
     fi
 
     # ========================================================================
-    # 4. TruFor - Direct URL (ZIP contains tar file)
+    # 3. TruFor - Direct URL (ZIP contains tar file)
     # ========================================================================
     local trufor_dir="${PHOTOHOLMES_TARGET}/trufor"
 
     # Check for the extracted weights file
     if check_file_exists_and_valid "$trufor_dir/trufor.pth"; then
-        log_info "  [4/5] TruFor already exists (skipped)"
+        log_info "  [3/4] TruFor already exists (skipped)"
         success_count=$((success_count + 1))
     else
-        log_info "  [4/5] Downloading TruFor..."
+        log_info "  [3/4] Downloading TruFor..."
         local tmp_zip=$(mktemp).zip
         local tmp_extract=$(mktemp -d)
         local download_success=false
@@ -888,19 +703,19 @@ print('✓ Weights pruned successfully')
             # Check minimum size (1MB for TruFor weights)
             local zip_size=$(get_file_size "$tmp_zip")
             if [ "$zip_size" -lt 1000000 ]; then
-                log_error "  [4/5] Downloaded file too small ($zip_size bytes)"
+                log_error "  [3/4] Downloaded file too small ($zip_size bytes)"
                 rm -f "$tmp_zip"
             else
                 # Validate it's actually a ZIP file
                 local file_type=$(file "$tmp_zip" | head -1)
                 if ! echo "$file_type" | grep -qi "zip"; then
-                    log_error "  [4/5] Downloaded file is not a ZIP archive"
-                    log_error "  [4/5] File type: $file_type"
+                    log_error "  [3/4] Downloaded file is not a ZIP archive"
+                    log_error "  [3/4] File type: $file_type"
                     rm -f "$tmp_zip"
                 else
                     # Test ZIP integrity
                     if ! unzip -t "$tmp_zip" >/dev/null 2>&1; then
-                        log_error "  [4/5] ZIP file is corrupted"
+                        log_error "  [3/4] ZIP file is corrupted"
                         rm -f "$tmp_zip"
                     else
                         mkdir -p "$trufor_dir"
@@ -913,7 +728,7 @@ print('✓ Weights pruned successfully')
                                 if [ "$tar_size" -gt 0 ]; then
                                     mv "$tmp_extract/weights/trufor.pth.tar" "$trufor_dir/trufor.pth"
                                     download_success=true
-                                    log_success "  [4/5] Downloaded TruFor ($(format_size "$tar_size"))"
+                                    log_success "  [3/4] Downloaded TruFor ($(format_size "$tar_size"))"
                                 fi
                             fi
                         fi
@@ -930,12 +745,12 @@ print('✓ Weights pruned successfully')
             success_count=$((success_count + 1))
         else
             rm -rf "$trufor_dir"  # Clean up incomplete download
-            log_error "  [4/5] Failed to download TruFor"
+            log_error "  [3/4] Failed to download TruFor"
         fi
     fi
 
     # ========================================================================
-    # 5. PSCCNet - Direct URL (ZIP)
+    # 4. PSCCNet - Direct URL (ZIP)
     # ========================================================================
     local psccnet_dir="${PHOTOHOLMES_TARGET}/psccnet"
     local psccnet_valid=false
@@ -944,11 +759,11 @@ print('✓ Weights pruned successfully')
     if check_file_exists_and_valid "$psccnet_dir/FENet.pth" && \
        check_file_exists_and_valid "$psccnet_dir/SegNet.pth" && \
        check_file_exists_and_valid "$psccnet_dir/ClsNet.pth"; then
-        log_info "  [5/5] PSCCNet already exists (skipped)"
+        log_info "  [4/4] PSCCNet already exists (skipped)"
         success_count=$((success_count + 1))
         psccnet_valid=true
     else
-        log_info "  [5/5] Downloading PSCCNet..."
+        log_info "  [4/4] Downloading PSCCNet..."
         local tmp_zip=$(mktemp).zip
         local tmp_extract=$(mktemp -d)
         local download_success=false
@@ -959,19 +774,19 @@ print('✓ Weights pruned successfully')
             # Check minimum size (1MB for PSCCNet weights)
             local zip_size=$(get_file_size "$tmp_zip")
             if [ "$zip_size" -lt 1000000 ]; then
-                log_error "  [5/5] Downloaded file too small ($zip_size bytes)"
+                log_error "  [4/4] Downloaded file too small ($zip_size bytes)"
                 rm -f "$tmp_zip"
             else
                 # Validate it's actually a ZIP file
                 local file_type=$(file "$tmp_zip" | head -1)
                 if ! echo "$file_type" | grep -qi "zip"; then
-                    log_error "  [5/5] Downloaded file is not a ZIP archive"
-                    log_error "  [5/5] File type: $file_type"
+                    log_error "  [4/4] Downloaded file is not a ZIP archive"
+                    log_error "  [4/4] File type: $file_type"
                     rm -f "$tmp_zip"
                 else
                     # Test ZIP integrity
                     if ! unzip -t "$tmp_zip" >/dev/null 2>&1; then
-                        log_error "  [5/5] ZIP file is corrupted"
+                        log_error "  [4/4] ZIP file is corrupted"
                         rm -f "$tmp_zip"
                     else
                         mkdir -p "$psccnet_dir"
@@ -1011,14 +826,14 @@ print('✓ Weights pruned successfully')
                                 download_success=true
                                 psccnet_valid=true
                                 local total_size=$(($(get_file_size "$psccnet_dir/FENet.pth") + $(get_file_size "$psccnet_dir/SegNet.pth") + $(get_file_size "$psccnet_dir/ClsNet.pth")))
-                                log_success "  [5/5] Downloaded PSCCNet ($(format_size "$total_size"))"
+                                log_success "  [4/4] Downloaded PSCCNet ($(format_size "$total_size"))"
                             fi
                         fi
                     fi
                 fi
             fi
         else
-            log_error "  [5/5] Failed to download PSCCNet"
+            log_error "  [4/4] Failed to download PSCCNet"
         fi
 
         # Cleanup
@@ -1029,7 +844,7 @@ print('✓ Weights pruned successfully')
             success_count=$((success_count + 1))
         else
             rm -rf "$psccnet_dir"  # Clean up incomplete download
-            log_error "  [5/5] Failed to download PSCCNet"
+            log_error "  [4/4] Failed to download PSCCNet"
         fi
     fi
 
@@ -1059,7 +874,9 @@ download_spacy() {
 
     # Check if key model files exist and are valid (non-empty)
     if ! $FORCE && check_dir_has_files "$spacy_model_path"; then
-        if check_file_exists_and_valid "$spacy_model_path/en_core_web_sm-3.7.1-py3-none-any.whl" || \
+        if check_file_exists_and_valid "$spacy_model_path/config.cfg" || \
+           compgen -G "$spacy_model_path/en_core_web_sm-*/config.cfg" >/dev/null || \
+           check_file_exists_and_valid "$spacy_model_path/en_core_web_sm-3.7.1-py3-none-any.whl" || \
            (check_file_exists_and_valid "$spacy_model_path/model.bin" && \
             check_file_exists_and_valid "$spacy_model_path/vocab"); then
             log_info "Already exists at ${spacy_model_path#$PROJECT_ROOT/} (skipped)"
@@ -1115,7 +932,6 @@ DOWNLOAD_DEEPFACE=false
 DOWNLOAD_DOCTR=false
 DOWNLOAD_HUGGINGFACE=false
 DOWNLOAD_MEDIAPIPE=false
-DOWNLOAD_NLTK=false
 DOWNLOAD_PHOTOHOLMES=false
 DOWNLOAD_SPACY=false
 VERBOSE=false
@@ -1159,10 +975,6 @@ while [[ $# -gt 0 ]]; do
             DOWNLOAD_MEDIAPIPE=true
             shift
             ;;
-        --nltk)
-            DOWNLOAD_NLTK=true
-            shift
-            ;;
         --photoholmes)
             DOWNLOAD_PHOTOHOLMES=true
             shift
@@ -1183,7 +995,6 @@ while [[ $# -gt 0 ]]; do
             echo "  --doctr            Download DocTR weights"
             echo "  --huggingface      Download HuggingFace models"
             echo "  --mediapipe        Download MediaPipe model"
-            echo "  --nltk             Download NLTK data"
             echo "  --photoholmes      Download PhotoHolmes weights"
             echo "  --spacy            Download spaCy model"
             echo "  --dry-run          Show what would be downloaded"
@@ -1203,8 +1014,7 @@ done
 # If no specific downloader selected, run all
 if [ "$DOWNLOAD_DEEPFACE" = false ] && [ "$DOWNLOAD_DOCTR" = false ] && \
    [ "$DOWNLOAD_HUGGINGFACE" = false ] && [ "$DOWNLOAD_MEDIAPIPE" = false ] && \
-   [ "$DOWNLOAD_NLTK" = false ] && [ "$DOWNLOAD_PHOTOHOLMES" = false ] && \
-   [ "$DOWNLOAD_SPACY" = false ]; then
+   [ "$DOWNLOAD_PHOTOHOLMES" = false ] && [ "$DOWNLOAD_SPACY" = false ]; then
     DOWNLOAD_ALL=true
 fi
 
@@ -1224,7 +1034,6 @@ RESULT_DEEPFACE=1
 RESULT_DOCTR=1
 RESULT_HUGGINGFACE=1
 RESULT_MEDIAPIPE=1
-RESULT_NLTK=1
 RESULT_PHOTOHOLMES=1
 RESULT_SPACY=1
 
@@ -1249,12 +1058,6 @@ fi
 if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_MEDIAPIPE" = true ]; then
     if download_mediapipe; then
         RESULT_MEDIAPIPE=0
-    fi
-fi
-
-if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_NLTK" = true ]; then
-    if download_nltk; then
-        RESULT_NLTK=0
     fi
 fi
 
@@ -1313,14 +1116,6 @@ if [ "$DRY_RUN" = false ]; then
         fi
     fi
 
-    if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_NLTK" = true ]; then
-        if [ $RESULT_NLTK -eq 0 ]; then
-            echo -e " ${GREEN}✓${NC} nltk"
-        else
-            echo -e " ${RED}✗${NC} nltk"
-        fi
-    fi
-
     if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_PHOTOHOLMES" = true ]; then
         if [ $RESULT_PHOTOHOLMES -eq 0 ]; then
             echo -e " ${GREEN}✓${NC} photoholmes"
@@ -1371,13 +1166,6 @@ if [ "$DRY_RUN" = false ]; then
         fi
     fi
 
-    if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_NLTK" = true ]; then
-        TOTAL_COUNT=$((TOTAL_COUNT + 1))
-        if [ $RESULT_NLTK -eq 0 ]; then
-            SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
-        fi
-    fi
-
     if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_PHOTOHOLMES" = true ]; then
         TOTAL_COUNT=$((TOTAL_COUNT + 1))
         if [ $RESULT_PHOTOHOLMES -eq 0 ]; then
@@ -1424,12 +1212,6 @@ fi
 
 if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_MEDIAPIPE" = true ]; then
     if [ $RESULT_MEDIAPIPE -ne 0 ]; then
-        exit 1
-    fi
-fi
-
-if [ "$DOWNLOAD_ALL" = true ] || [ "$DOWNLOAD_NLTK" = true ]; then
-    if [ $RESULT_NLTK -ne 0 ]; then
         exit 1
     fi
 fi

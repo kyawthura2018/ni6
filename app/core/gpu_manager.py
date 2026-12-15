@@ -34,7 +34,6 @@ class ModelType(Enum):
     DEEPFACE_FACE_VERIFICATION = "deepface_face_verification"
     DOCTR_OCR = "doctr_ocr"
     BERT_NER = "bert_ner"
-    GLINER_NER = "gliner_ner"
     LAYOUTLM_NER = "layoutlm_ner"
 
 
@@ -476,11 +475,3 @@ def get_gpu_manager() -> GPUResourceManager:
             if _gpu_manager is None:
                 _gpu_manager = GPUResourceManager()
     return _gpu_manager
-
-
-async def shutdown_gpu_manager():
-    """Shutdown the global GPU resource manager"""
-    global _gpu_manager
-    if _gpu_manager is not None:
-        await _gpu_manager.shutdown()
-        _gpu_manager = None
