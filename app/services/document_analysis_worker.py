@@ -809,9 +809,17 @@ class DocumentAnalysisWorker:
                 except Exception:
                     pass
 
+            # Strip plaintext secrets before replicating result to peers
+            sanitized_response = dict(response_data) if isinstance(response_data, dict) else response_data
+            if isinstance(sanitized_response, dict):
+                for sensitive_key in ("secret_share", "client_secret_share", "otp_code", "otp_number"):
+                    sanitized_response.pop(sensitive_key, None)
+                if sanitized_response.get("extracted_data_encrypted") and "extracted_data" in sanitized_response:
+                    sanitized_response["extracted_data"] = "<encrypted>"
+
             job_broadcast_service.broadcast_job_result(
                 job_id=job_id,
-                response_data=response_data,
+                response_data=sanitized_response,
                 request_data_decrypted_stripped=strip_large_fields(request_data),
                 user_key_info=user_key_info
             )
@@ -835,36 +843,61 @@ class DocumentAnalysisWorker:
             return False
 
     async def _send_callback_async(self, callback_url: str, job_id: str, response_data: dict) -> bool:
-        """Async implementation of callback sending"""
+        """Async implementation of callback sending with SSRF validation & secret scrubbing."""
         try:
+            from app.utils.ssrf_guard import validate_outbound_url, _get_env_allowed_hosts, SSRFBlockedError
+
+            allowed_hosts = _get_env_allowed_hosts("CALLBACK_ALLOWED_HOSTS")
+            try:
+                safe_url = validate_outbound_url(callback_url, allow_http=True, allowed_hosts=allowed_hosts)
+            except SSRFBlockedError as sec_err:
+                self.logger.warning(f"Blocked unsafe callback URL for job {job_id}: {sec_err}")
+                return False
+
+            sanitized_results = dict(response_data) if isinstance(response_data, dict) else response_data
+            if isinstance(sanitized_results, dict):
+                for secret_key in (
+                    "secret_share",
+                    "client_secret_share",
+                    "encrypted_secret_share",
+                    "shares",
+                    "otp_code",
+                    "otp_number",
+                    "iv",
+                ):
+                    sanitized_results.pop(secret_key, None)
+                if "extracted_data" in sanitized_results:
+                    sanitized_results["extracted_data"] = None
+
             # Prepare callback payload
             callback_payload = {
                 "job_id": job_id,
                 "status": JobStatus.COMPLETED.value,
                 "created_at": datetime.now().isoformat(),
-                "results": response_data
+                "results": sanitized_results
             }
 
             # Mark callback attempt in database
             self.job_manager.mark_callback_attempted(job_id)
 
-            # Send async HTTP POST request with timeout
+            # Send async HTTP POST request without following redirects to internal hosts
             timeout = aiohttp.ClientTimeout(total=self.callback_timeout)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(
-                    callback_url,
+                    safe_url,
                     json=callback_payload,
+                    allow_redirects=False,
                     headers={
                         "Content-Type": "application/json",
                         "User-Agent": "DocumentAnalysisWorker/1.0"
                     }
                 ) as response:
-                    if response.status == 200:
+                    if 200 <= response.status < 300:
                         self.logger.info(f"Callback sent successfully for job {job_id}")
                         return True
                     else:
                         response_text = await response.text()
-                        error_msg = f"Callback failed with status {response.status}: {response_text}"
+                        error_msg = f"Callback failed with status {response.status}: {response_text[:200]}"
                         self.logger.error(error_msg)
                         return False
 

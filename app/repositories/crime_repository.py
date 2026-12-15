@@ -77,13 +77,13 @@ class CrimeRepository(BaseRepository):
             except MySQLError as e:
                 logger.error(f"Error getting all crime entries (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
-                    return []
+                    raise
                 import time
                 time.sleep(0.1)
             finally:
                 if conn:
                     conn.close()
-        return []
+        raise RuntimeError("Failed to query all crime entries")
 
     def search_by_name(
         self,
@@ -139,13 +139,13 @@ class CrimeRepository(BaseRepository):
             except MySQLError as e:
                 logger.error(f"Error searching crime entries by name (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
-                    return []
+                    raise
                 import time
                 time.sleep(0.1)
             finally:
                 if conn:
                     conn.close()
-        return []
+        raise RuntimeError("Failed to search crime entries by name")
 
     def search_sanctions_by_name(
         self,
@@ -202,13 +202,13 @@ class CrimeRepository(BaseRepository):
             except MySQLError as e:
                 logger.error(f"Error searching sanctions by name (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
-                    return []
+                    raise
                 import time
                 time.sleep(0.1)
             finally:
                 if conn:
                     conn.close()
-        return []
+        raise RuntimeError("Failed to search sanctions by name")
 
     def search_by_filters(
         self,
@@ -299,13 +299,13 @@ class CrimeRepository(BaseRepository):
             except MySQLError as e:
                 logger.error(f"Error in search_by_filters (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
-                    return []
+                    raise
                 import time
                 time.sleep(0.1)
             finally:
                 if conn:
                     conn.close()
-        return []
+        raise RuntimeError("Failed to search crime entries by filters")
 
     # ==================== Utility Operations ====================
 
@@ -341,13 +341,13 @@ class CrimeRepository(BaseRepository):
             except MySQLError as e:
                 logger.error(f"Error getting crime entry count (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
-                    return 0
+                    raise
                 import time
                 time.sleep(0.1)
             finally:
                 if conn:
                     conn.close()
-        return 0
+        raise RuntimeError("Failed to query crime entry count")
 
     def is_source_empty(self, source_key: str) -> bool:
         """

@@ -530,13 +530,16 @@ class OSINTScreeningService:
 
         for url in page_urls:
             try:
-                # Fetch page content
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    response = await client.get(url)
-                    response.raise_for_status()
+                from app.utils.ssrf_guard import async_safe_http_get_bytes
+                raw_bytes, _ = await async_safe_http_get_bytes(
+                    url,
+                    max_bytes=2 * 1024 * 1024,
+                    timeout=15.0,
+                )
+                page_html = raw_bytes.decode("utf-8", errors="replace")
 
                 # Extract article content using trafilatura
-                content = trafilatura.extract_content(response.text)
+                content = trafilatura.extract_content(page_html)
 
                 if not content:
                     self.logger.warning(f"Could not extract content from {url}")
@@ -544,7 +547,7 @@ class OSINTScreeningService:
 
                 # Get title from HTML
                 from bs4 import BeautifulSoup
-                soup = BeautifulSoup(response.text, 'html.parser')
+                soup = BeautifulSoup(page_html, 'html.parser')
                 title_tag = soup.find('title')
                 title_text = title_tag.get_text() if title_tag else ""
 
@@ -610,20 +613,27 @@ class OSINTScreeningService:
         if not self.nlp_service or not self.nlp_service._initialized:
             return result
 
-        # LLM sentiment analysis (replaces VADER)
+        # LLM sentiment analysis + independent FinBERT financial-crime check (fail closed on negative signals)
         sentiment = await self.nlp_service.analyze_sentiment_vader(combined_text)
+        result['sentiment'] = sentiment
 
-        if sentiment['compound'] < self.settings.nlp_sentiment_threshold:  # Default -0.3
+        finbert_result = None
+        if self.settings.enable_nlp_enhanced_analysis:
+            try:
+                deep_analysis = self.nlp_service.extract_event_type(body)
+                finbert_result = await self.nlp_service.classify_financial_crime_finbert(combined_text)
+                result['deep_analysis'] = deep_analysis
+            except Exception as e:
+                self.logger.debug(f"FinBERT analysis failed for {url}: {e}")
+
+        is_negative_llm = (sentiment or {}).get('compound', 0.0) < self.settings.nlp_sentiment_threshold
+        is_negative_finbert = (
+            isinstance(finbert_result, dict)
+            and finbert_result.get('category') not in (None, 'none')
+            and float(finbert_result.get('confidence', 0.0)) >= 0.65
+        )
+        if is_negative_llm or is_negative_finbert:
             result['risk_level'] = 'negative'
-            result['sentiment'] = sentiment
-
-            # FinBERT deep analysis for negative items
-            if self.settings.enable_nlp_enhanced_analysis:
-                try:
-                    deep_analysis = self.nlp_service.extract_event_type(body)
-                    result['deep_analysis'] = deep_analysis
-                except Exception as e:
-                    self.logger.debug(f"FinBERT analysis failed for {url}: {e}")
 
         return result
 

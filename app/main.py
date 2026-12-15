@@ -98,7 +98,8 @@ def validate_photoholmes_weights(logger):
         from app.utils.weight_startup_check import verify_photoholmes_weights_on_startup
 
         logger.info("🔍 Verifying PhotoHolmes weights...")
-        weights_ready = verify_photoholmes_weights_on_startup(auto_download=True)
+        allow_download = os.getenv("ALLOW_RUNTIME_WEIGHT_DOWNLOAD", "false").lower() == "true"
+        weights_ready = verify_photoholmes_weights_on_startup(auto_download=allow_download)
 
         if weights_ready:
             logger.info("✅ PhotoHolmes weights verification passed")

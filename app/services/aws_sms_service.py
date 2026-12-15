@@ -281,9 +281,9 @@ class AWSSMSService:
             if otp_generator_func:
                 otp_code = otp_generator_func()
             else:
-                # Default simple OTP generation
-                import random
-                otp_code = f"{random.randint(100000, 999999)}"
+                # Cryptographically secure OTP generation
+                import secrets
+                otp_code = f"{100000 + secrets.randbelow(900000)}"
 
             # Personalize message if name is provided
             name = recipient.get('name', '')

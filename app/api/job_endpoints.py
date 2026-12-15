@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends, Query, Path, Request
+from fastapi import APIRouter, Body, HTTPException, Depends, Query, Path, Request
+from app import limiter
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from typing import Optional
@@ -90,8 +91,10 @@ def get_job_manager(request: Request) -> JobManager:
 
 
 @router.post("/analyze-async-signed", response_model=JobSubmissionResponse, status_code=202)
+@limiter.limit("30/10minutes")
 async def submit_signed_analysis_job(
-    request: SignedJobRequest,
+    request: Request,
+    payload: SignedJobRequest = Body(...),
     job_mgr: JobManager = Depends(get_job_manager)
 ):
     """
@@ -138,25 +141,25 @@ async def submit_signed_analysis_job(
         # 1. Verify signature using ECDSARecovery
         from app.repositories.user_key_repository import UserKeyRepository
         from app.repositories.otp_repository import OTPRepository
-        from app.core.key.ecdsa_recovery import ECDSARecovery
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 
         # Check both tables to determine authentication source
         # - user_keys exists: Verified user (passport, bank_statement, etc.)
         # - otp exists with is_verified=False: Initial selfie submission (before user_keys record created)
         # - neither exists: Invalid public key
         user_key_repo = UserKeyRepository()
-        user_key = user_key_repo.get_key_by_public_key(request.client_public_key)
+        user_key = user_key_repo.get_key_by_public_key(payload.client_public_key)
 
         otp_repo = OTPRepository()
-        otp_record = otp_repo.get_otp_by_public_key(request.client_public_key)
+        otp_record = otp_repo.get_otp_by_public_key(payload.client_public_key)
 
         # Determine auth source based on verification state
         if user_key:
             # Verified user - authenticate via user_keys table
-            logger.info(f"Authenticating verified user via user_keys table: {request.client_public_key[:16]}...")
+            logger.info(f"Authenticating verified user via user_keys table: {payload.client_public_key[:16]}...")
         elif otp_record and not otp_record.get('is_verified'):
             # Unverified OTP record - this is initial selfie submission
-            logger.info(f"Authenticating initial selfie via otp table: {request.client_public_key[:16]}...")
+            logger.info(f"Authenticating initial selfie via otp table: {payload.client_public_key[:16]}...")
         else:
             # Not found in user_keys, and no pending OTP record
             raise HTTPException(
@@ -166,36 +169,58 @@ async def submit_signed_analysis_job(
 
         # 2. Verify signature using the client_public_key (registered key or OTP key)
         # The client signs "request:{timestamp}" with their registered private key
-        message = f"request:{request.timestamp}"
+        message = f"request:{payload.timestamp}"
 
         # Verify signature
         is_valid = ECDSARecovery.verify_signature(
             message=message,
-            r=request.signature.r,
-            s=request.signature.s,
-            public_key=request.client_public_key
+            r=payload.signature.r,
+            s=payload.signature.s,
+            public_key=payload.client_public_key
         )
 
         if not is_valid:
-            logger.warning(f"Signature verification failed for public key: {request.client_public_key[:16]}...")
+            logger.warning(f"Signature verification failed for public key: {payload.client_public_key[:16]}...")
             raise HTTPException(
                 status_code=401,
                 detail="Invalid signature"
             )
 
+        if not signature_replay_guard.check_and_record(
+            payload.client_public_key, message, payload.signature.r, payload.signature.s
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Signature expired or replayed"
+            )
+
+        if payload.callback_url:
+            from app.utils.ssrf_guard import validate_outbound_url, _get_env_allowed_hosts, SSRFBlockedError
+            try:
+                validate_outbound_url(
+                    payload.callback_url,
+                    allow_http=True,
+                    allowed_hosts=_get_env_allowed_hosts("CALLBACK_ALLOWED_HOSTS"),
+                )
+            except SSRFBlockedError:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid callback URL"
+                )
+
         # 3. Build JobRequest from signed request
         # Note: files array is empty for encrypted envelope mode
         # The worker will decrypt the payload and extract the files
         job_request = JobRequest(
-            client_public_key=request.client_public_key,
+            client_public_key=payload.client_public_key,
             iv="",  # Encrypted envelope mode - no separate IV
             files=[],  # Extracted from encrypted_payload by worker
-            target_server_public_key=request.target_server_public_key,
-            encrypted_key=request.encrypted_key,
-            key_iv=request.key_iv,
-            encrypted_payload=request.encrypted_payload,
-            payload_iv=request.payload_iv,
-            callback_url=request.callback_url
+            target_server_public_key=payload.target_server_public_key,
+            encrypted_key=payload.encrypted_key,
+            key_iv=payload.key_iv,
+            encrypted_payload=payload.encrypted_payload,
+            payload_iv=payload.payload_iv,
+            callback_url=payload.callback_url
         )
 
         # 4. Submit job with state validation (skip_state_validation=False means validate)
@@ -207,17 +232,17 @@ async def submit_signed_analysis_job(
             return response
         else:
             raise HTTPExceptionHelper.internal_server_error(
-                message=response.message,
-                details="Failed to queue analysis job"
+                message="Failed to queue analysis job",
+                details="Internal error"
             )
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Unexpected error in submit_signed_analysis_job: {str(e)}")
+        logger.error(f"Unexpected error in submit_signed_analysis_job: {type(e).__name__}: {str(e)}")
         raise HTTPExceptionHelper.internal_server_error(
             message="Failed to submit analysis job",
-            details=str(e)
+            details="Internal server error"
         )
 
 
@@ -394,7 +419,7 @@ async def get_verification_state_signed(
         from app.repositories.document_submission_repository import DocumentSubmissionRepository
         from app.repositories.user_key_repository import UserKeyRepository
         from app.repositories.otp_repository import OTPRepository
-        from app.core.key.ecdsa_recovery import ECDSARecovery
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 
         # Verify signature first using ECDSARecovery
         message = f"request:{request.timestamp}"

@@ -20,7 +20,7 @@ def load_weights(
         For example, VIT weights from SAM checkpoint have 'module.net.image_encoder.*' prefix.
     """
     if isinstance(weights, str):
-        weights_ = torch.load(weights, map_location=torch.device(device))
+        weights_ = torch.load(weights, map_location=torch.device(device), weights_only=True)
     else:
         weights_ = weights
 

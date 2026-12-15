@@ -1,8 +1,34 @@
-from typing import Optional, Dict, Any, List
-from datetime import datetime
+from typing import Optional, Dict, Any, List, Tuple
+from datetime import datetime, timezone
+import hmac
 from mysql.connector.errors import Error as MySQLError
 from app.core import logger
 from .base_repository import BaseRepository
+
+
+ALLOWED_OTP_COLUMNS = frozenset({
+    'email',
+    'mobile_number',
+    'country_code',
+    'public_key',
+    'encrypted_secret_share',
+    'device_id',
+    'api_url',
+    'random_number',
+    'otp_id',
+    'delivery_method',
+    'expires_at',
+    'attempts',
+    'max_attempts',
+    'is_verified',
+})
+
+
+def _validate_otp_columns(data: Dict[str, Any]) -> None:
+    """Reject any SQL column name not in ALLOWED_OTP_COLUMNS (prevents SQLi via dict keys)."""
+    for col in data.keys():
+        if col not in ALLOWED_OTP_COLUMNS:
+            raise ValueError(f"Disallowed OTP column: {col}")
 
 
 class OTPRepository(BaseRepository):
@@ -11,89 +37,35 @@ class OTPRepository(BaseRepository):
 
     def create_otp(self, otp_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
-        Create OTP record supporting both email (legacy) and mobile number.
-
-        For SMS OTP, uses UPDATE-first pattern to minimize lock contention:
-        1. Try UPDATE first (if record exists)
-        2. If UPDATE affects 0 rows, then INSERT
-        This avoids the race condition in check-then-insert pattern.
-
-        Args:
-            otp_data: Dict containing OTP data (mobile_number, email, random_number, etc.)
-
-        Returns:
-            Created OTP record or None if failed
+        Create or update OTP record scoped strictly by public_key (when provided)
+        so one client key cannot overwrite another key's pending OTP via mobile_number.
         """
         from app.core.db.database import get_db_connection_context
+
+        _validate_otp_columns(otp_data)
 
         max_retries = 3
         for attempt in range(max_retries):
             try:
                 with get_db_connection_context() as conn:
-                    # Determine if this is SMS or email OTP
-                    base_fields = []  # Declare in outer scope for use in SELECT later
-                    if 'mobile_number' in otp_data and otp_data['mobile_number']:
-                        # SMS OTP - try UPDATE first (minimizes lock contention)
-                        # If UPDATE affects 0 rows, then INSERT
-                        # This avoids the race condition in check-then-insert pattern
-                        mobile = otp_data['mobile_number']
+                    base_fields: List[str] = []
+                    if otp_data.get('public_key'):
+                        existing_otp = self.get_unverified_otp_by_public_key(otp_data['public_key'])
+                        if existing_otp:
+                            logger.debug(f"Updating existing OTP for public_key: {otp_data['public_key'][:16]}...")
+                            return self.update_otp_by_public_key(otp_data['public_key'], otp_data)
 
-                        # Try UPDATE first with conditional SET for encrypted_secret_share
-                        # Build update data with conditional SET logic using positional parameters
-                        update_items = []
-                        update_values = []
-                        for k, v in otp_data.items():
-                            if k == 'mobile_number':
-                                continue  # Skip mobile_number in SET clause
-                            elif k == 'encrypted_secret_share':
-                                # Only update encrypted_secret_share if new value is NOT NULL
-                                update_items.append(f"{k} = CASE WHEN %s IS NOT NULL THEN %s ELSE {k} END")
-                                update_values.extend([v, v])
-                            else:
-                                update_items.append(f"{k} = %s")
-                                update_values.append(v)
-
-                        if update_items:
-                            set_clause = ", ".join(update_items)
-                            update_values.append(mobile)  # For WHERE clause
-
-                            # Try UPDATE first
-                            update_query = f"""
-                                UPDATE otp
-                                SET {set_clause}, updated_at = CURRENT_TIMESTAMP
-                                WHERE mobile_number = %s
-                            """
-
-                            with conn.cursor(buffered=True) as cursor:
-                                cursor.execute(update_query, tuple(update_values))
-                                conn.commit()
-                                if cursor.rowcount > 0:
-                                    # UPDATE succeeded - fetch and return the updated record
-                                    select_query = """
-                                        SELECT id, mobile_number, country_code, public_key, encrypted_secret_share,
-                                               random_number, otp_id, delivery_method, expires_at, attempts, max_attempts,
-                                               is_verified, created_at, updated_at
-                                        FROM otp
-                                        WHERE mobile_number = %s
-                                    """
-                                    cursor.execute(select_query, (mobile,))
-                                    result = cursor.fetchone()
-                                    logger.info(f"Updated existing OTP for mobile_number: {mobile}")
-                                    return result
-
-                        # UPDATE didn't find any row (rowcount = 0), proceed with INSERT
-                        logger.debug(f"No existing OTP found for {mobile}, proceeding with INSERT")
-
-                        # Build dynamic INSERT query
-                        base_fields = ['mobile_number', 'random_number', 'otp_id', 'delivery_method',
-                                      'expires_at', 'attempts', 'max_attempts', 'is_verified']
-                        insert_values = [otp_data.get('mobile_number'), otp_data.get('random_number'),
-                                        otp_data.get('otp_id'), otp_data.get('delivery_method'),
-                                        otp_data.get('expires_at'), otp_data.get('attempts', 0),
-                                        otp_data.get('max_attempts', 3), otp_data.get('is_verified', False)]
-
-                        # Add optional fields if provided
-                        optional_fields = ['public_key', 'country_code', 'encrypted_secret_share', 'device_id', 'api_url']
+                        base_fields = [
+                            'public_key', 'random_number', 'otp_id', 'delivery_method',
+                            'expires_at', 'attempts', 'max_attempts', 'is_verified'
+                        ]
+                        insert_values = [
+                            otp_data.get('public_key'), otp_data.get('random_number'),
+                            otp_data.get('otp_id'), otp_data.get('delivery_method'),
+                            otp_data.get('expires_at'), otp_data.get('attempts', 0),
+                            otp_data.get('max_attempts', 3), otp_data.get('is_verified', False),
+                        ]
+                        optional_fields = ['mobile_number', 'country_code', 'encrypted_secret_share', 'device_id', 'api_url']
                         for field in optional_fields:
                             if field in otp_data and otp_data.get(field) is not None:
                                 base_fields.append(field)
@@ -101,101 +73,78 @@ class OTPRepository(BaseRepository):
 
                         fields_str = ', '.join(base_fields)
                         placeholders = ', '.join(['%s'] * len(base_fields))
+                        query = f"INSERT INTO otp ({fields_str}) VALUES ({placeholders})"
+                    elif otp_data.get('mobile_number'):
+                        mobile = otp_data['mobile_number']
+                        base_fields = [
+                            'mobile_number', 'random_number', 'otp_id', 'delivery_method',
+                            'expires_at', 'attempts', 'max_attempts', 'is_verified'
+                        ]
+                        insert_values = [
+                            otp_data.get('mobile_number'), otp_data.get('random_number'),
+                            otp_data.get('otp_id'), otp_data.get('delivery_method'),
+                            otp_data.get('expires_at'), otp_data.get('attempts', 0),
+                            otp_data.get('max_attempts', 3), otp_data.get('is_verified', False),
+                        ]
+                        optional_fields = ['country_code', 'encrypted_secret_share', 'device_id', 'api_url']
+                        for field in optional_fields:
+                            if field in otp_data and otp_data.get(field) is not None:
+                                base_fields.append(field)
+                                insert_values.append(otp_data[field])
 
-                        query = f"""
-                            INSERT INTO otp ({fields_str})
-                            VALUES ({placeholders})
-                        """
+                        fields_str = ', '.join(base_fields)
+                        placeholders = ', '.join(['%s'] * len(base_fields))
+                        query = f"INSERT INTO otp ({fields_str}) VALUES ({placeholders})"
                     else:
-                        # Check if this is public_key based OTP (no mobile_number, no email)
-                        if 'public_key' in otp_data and otp_data['public_key']:
-                            # Public key based OTP - for encrypted response delivery
-                            # Check if OTP already exists for this public_key
-                            existing_otp = self.get_unverified_otp_by_public_key(otp_data['public_key'])
-                            if existing_otp:
-                                logger.debug(f"Updating existing OTP for public_key: {otp_data['public_key'][:16]}...")
-                                return self.update_otp_by_public_key(otp_data['public_key'], otp_data)
+                        if self._record_exists('email', otp_data['email']):
+                            logger.debug(f"Updating existing OTP for email: {otp_data['email']}")
+                            return self.update_otp(otp_data['email'], otp_data)
 
-                            # Build dynamic INSERT query (using positional parameters)
-                            base_fields = ['public_key', 'random_number', 'otp_id', 'delivery_method',
-                                          'expires_at', 'attempts', 'max_attempts', 'is_verified']
-                            insert_values = [otp_data.get('public_key'), otp_data.get('random_number'),
-                                            otp_data.get('otp_id'), otp_data.get('delivery_method'),
-                                            otp_data.get('expires_at'), otp_data.get('attempts', 0),
-                                            otp_data.get('max_attempts', 3), otp_data.get('is_verified', False)]
-
-                            # Add optional fields if provided
-                            optional_fields = ['country_code', 'encrypted_secret_share', 'device_id', 'api_url']
-                            for field in optional_fields:
-                                if field in otp_data and otp_data.get(field) is not None:
-                                    base_fields.append(field)
-                                    insert_values.append(otp_data[field])
-
-                            fields_str = ', '.join(base_fields)
-                            placeholders = ', '.join(['%s'] * len(base_fields))
-
-                            query = f"""
-                                INSERT INTO otp ({fields_str})
-                                VALUES ({placeholders})
-                            """
-                        else:
-                            # Email OTP (legacy) - keep existing logic
-                            if self._record_exists('email', otp_data['email']):
-                                logger.debug(f"Updating existing OTP for email: {otp_data['email']}")
-                                return self.update_otp(otp_data['email'], otp_data)
-
-                            query = """
-                                INSERT INTO otp (email, random_number)
-                                VALUES (%s, %s)
-                            """
-                            insert_values = [otp_data['email'], otp_data['random_number']]
+                        query = """
+                            INSERT INTO otp (email, random_number)
+                            VALUES (%s, %s)
+                        """
+                        insert_values = [otp_data['email'], otp_data['random_number']]
 
                     with conn.cursor(dictionary=True, buffered=True) as cursor:
-                        # Execute query with appropriate parameters
-                        if 'mobile_number' in otp_data and otp_data['mobile_number']:
-                            cursor.execute(query, tuple(insert_values))
-                        elif 'public_key' in otp_data and otp_data['public_key']:
-                            cursor.execute(query, tuple(insert_values))
-                        else:
-                            cursor.execute(query, tuple(insert_values))
+                        cursor.execute(query, tuple(insert_values))
                         conn.commit()
 
-                        # Fetch the inserted record via separate SELECT (MySQL doesn't support RETURNING)
-                        # Determine which field to use for lookup based on OTP type
-                        if 'mobile_number' in otp_data and otp_data['mobile_number']:
-                            # Mobile OTP - build dynamic SELECT based on fields inserted
-                            select_fields = ', '.join([f for f in base_fields if f != 'id'] + ['id', 'created_at'])
-                            select_query = f"""
-                                SELECT {select_fields}
-                                FROM otp WHERE mobile_number = %s
-                            """
-                            cursor.execute(select_query, (otp_data['mobile_number'],))
-                        elif 'public_key' in otp_data and otp_data['public_key']:
-                            # Public key OTP - build dynamic SELECT based on fields inserted
+                        if otp_data.get('public_key'):
                             select_fields = ', '.join([f for f in base_fields if f != 'id'] + ['id', 'created_at'])
                             select_query = f"""
                                 SELECT {select_fields}
                                 FROM otp WHERE public_key = %s
+                                ORDER BY id DESC LIMIT 1
                             """
                             cursor.execute(select_query, (otp_data['public_key'],))
+                        elif otp_data.get('mobile_number'):
+                            select_fields = ', '.join([f for f in base_fields if f != 'id'] + ['id', 'created_at'])
+                            select_query = f"""
+                                SELECT {select_fields}
+                                FROM otp WHERE mobile_number = %s
+                                ORDER BY id DESC LIMIT 1
+                            """
+                            cursor.execute(select_query, (otp_data['mobile_number'],))
                         else:
-                            # Email OTP (legacy)
                             select_query = """
                                 SELECT id, email, random_number, created_at
                                 FROM otp WHERE email = %s
+                                ORDER BY id DESC LIMIT 1
                             """
                             cursor.execute(select_query, (otp_data['email'],))
 
                         result = cursor.fetchone()
-                        logger.info(f"Created OTP record: {result.get('id')}")
+                        logger.info(f"Created OTP record: {result.get('id') if result else None}")
                         return result
 
+            except ValueError:
+                raise
             except (MySQLError, Exception) as e:
                 logger.error(f"Error creating OTP (attempt {attempt + 1}/{max_retries}): {e}")
                 if attempt == max_retries - 1:
                     logger.error(f"Failed to create OTP after {max_retries} attempts")
                     return None
-                # Brief delay before retry
                 import time
                 time.sleep(0.1)
         return None
@@ -306,55 +255,98 @@ class OTPRepository(BaseRepository):
         return None
 
     def get_otp_by_public_key(self, public_key: str) -> Optional[Dict[str, Any]]:
-        """
-        Get OTP by client public key.
-
-        Args:
-            public_key: Client's public key (hex string)
-
-        Returns:
-            OTP record or None if not found
-        """
+        """Get OTP by client public key."""
         from app.core.db.database import get_db_connection_context
 
-        # Try both email and mobile_number based lookups
-        queries = [
-            """
+        query = """
             SELECT id, email, mobile_number, country_code, public_key, encrypted_secret_share,
                    device_id, api_url, random_number, otp_id, delivery_method, expires_at, attempts, max_attempts,
                    is_verified, created_at, updated_at
             FROM otp
             WHERE public_key = %s
-            """,
-            """
-            SELECT id, email, mobile_number, country_code, public_key, encrypted_secret_share,
-                   device_id, api_url, random_number, otp_id, delivery_method, expires_at, attempts, max_attempts,
-                   is_verified, created_at, updated_at
-            FROM otp
-            WHERE email = %s OR mobile_number = %s
-            """
-        ]
+            ORDER BY created_at DESC LIMIT 1
+        """
+        try:
+            with get_db_connection_context() as conn:
+                with conn.cursor(dictionary=True) as cursor:
+                    cursor.execute(query, (public_key,))
+                    result = cursor.fetchone()
+                    if result:
+                        logger.debug(f"Found OTP for public_key: {public_key[:16]}...")
+                    return result
+        except MySQLError as e:
+            logger.error(f"Error fetching OTP for public_key {public_key[:16]}...: {e}")
+            return None
 
-        for i, query in enumerate(queries):
-            try:
-                with get_db_connection_context() as conn:
-                    with conn.cursor(dictionary=True) as cursor:
-                        if i == 0:
-                            cursor.execute(query, (public_key,))
-                        else:
-                            cursor.execute(query, (public_key, public_key))
-                        result = cursor.fetchone()
-                        if result:
-                            logger.debug(f"Found OTP for public_key: {public_key[:16]}...")
-                            return result
-            except MySQLError as e:
-                if i == 0:
-                    # First query might fail if public_key column doesn't exist
-                    continue
-                logger.error(f"Error fetching OTP for public_key {public_key[:16]}...: {e}")
-                break
+    def consume_otp_for_public_key(
+        self,
+        public_key: str,
+        submitted_otp: str,
+    ) -> Tuple[bool, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Atomically validate and mark an OTP as verified for `public_key` under FOR UPDATE lock.
 
-        return None
+        Returns (success, error_message, error_code, otp_row).
+        """
+        from app.core.db.database import get_db_connection_context
+        from app.dto import DocumentErrorCode
+
+        try:
+            with get_db_connection_context() as conn:
+                with conn.cursor(dictionary=True, buffered=True) as cursor:
+                    cursor.execute(
+                        """
+                        SELECT id, mobile_number, country_code, public_key, random_number,
+                               expires_at, attempts, max_attempts, is_verified
+                        FROM otp
+                        WHERE public_key = %s
+                        ORDER BY created_at DESC LIMIT 1
+                        FOR UPDATE
+                        """,
+                        (public_key,),
+                    )
+                    otp_row = cursor.fetchone()
+                    if not otp_row:
+                        conn.rollback()
+                        return False, "OTP validation failed - no OTP found for this public key", DocumentErrorCode.SELFIE_OTP_NOT_FOUND, None
+
+                    if otp_row.get("is_verified"):
+                        conn.rollback()
+                        return False, "OTP validation failed - OTP already verified", DocumentErrorCode.SELFIE_OTP_ALREADY_VERIFIED, None
+
+                    if otp_row.get("expires_at"):
+                        expires_at = otp_row["expires_at"]
+                        if expires_at.tzinfo is None:
+                            expires_at = expires_at.replace(tzinfo=timezone.utc)
+                        if datetime.now(timezone.utc) > expires_at:
+                            conn.rollback()
+                            return False, "OTP validation failed - OTP expired", DocumentErrorCode.SELFIE_OTP_EXPIRED, None
+
+                    attempts = otp_row.get("attempts") or 0
+                    max_attempts = otp_row.get("max_attempts") or 3
+                    if attempts >= max_attempts:
+                        conn.rollback()
+                        return False, "OTP validation failed - maximum verification attempts exceeded", DocumentErrorCode.SELFIE_OTP_INCORRECT, None
+
+                    expected_otp = str(otp_row.get("random_number") or "")
+                    if not hmac.compare_digest(expected_otp, str(submitted_otp or "")):
+                        cursor.execute(
+                            "UPDATE otp SET attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                            (otp_row["id"],),
+                        )
+                        conn.commit()
+                        return False, "OTP validation failed - incorrect OTP", DocumentErrorCode.SELFIE_OTP_INCORRECT, None
+
+                    cursor.execute(
+                        "UPDATE otp SET is_verified = TRUE, attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                        (otp_row["id"],),
+                    )
+                    conn.commit()
+                    otp_row["is_verified"] = True
+                    return True, None, None, otp_row
+        except MySQLError as e:
+            logger.error(f"Error consuming OTP for public_key {public_key[:16]}...: {e}")
+            return False, "OTP validation failed", DocumentErrorCode.PROCESSING_ERROR, None
 
     def get_unverified_otp_by_public_key(self, public_key: str) -> Optional[Dict[str, Any]]:
         """
@@ -403,6 +395,8 @@ class OTPRepository(BaseRepository):
 
         if not update_data:
             return None
+
+        _validate_otp_columns(update_data)
 
         # Determine if identifier is email or mobile number
         identifier_field = 'mobile_number' if identifier.startswith('+') else 'email'
@@ -467,6 +461,8 @@ class OTPRepository(BaseRepository):
 
         if not update_data:
             return None
+
+        _validate_otp_columns(update_data)
 
         # Build SET clause with special handling for encrypted_secret_share
         set_items = []
@@ -871,11 +867,10 @@ class OTPRepository(BaseRepository):
             self.increment_otp_attempts(mobile_number)
             return {
                 'valid': False,
-                'message': f'Invalid OTP code. Expected: {otp.get("random_number")}, Got: {otp_code}',
+                'message': 'Invalid OTP code',
                 'otp_status': 'invalid_code',
                 'job_created_at': job_created_at,
                 'otp_created_at': otp.get('created_at'),
-                'expected_otp': otp.get('random_number')
             }
 
         # Validate using job timestamp instead of current time
@@ -909,7 +904,6 @@ class OTPRepository(BaseRepository):
             'otp_status': 'verified',
             'job_created_at': job_created_at,
             'otp_created_at': otp_created_at,
-            'otp_code': otp.get('random_number'),
             'otp_id': otp.get('otp_id'),
             'expires_at': otp.get('expires_at')
         }
@@ -988,11 +982,10 @@ class OTPRepository(BaseRepository):
             self.increment_otp_attempts(mobile_number)
             return {
                 'valid': False,
-                'message': f'Invalid OTP code. Expected: {otp.get("random_number")}, Got: {otp_code}',
+                'message': 'Invalid OTP code',
                 'otp_status': 'invalid_code',
                 'client_timestamp': client_datetime,
                 'otp_created_at': otp.get('created_at'),
-                'expected_otp': otp.get('random_number')
             }
 
         # Validate using signed client timestamp
@@ -1023,7 +1016,6 @@ class OTPRepository(BaseRepository):
             'otp_status': 'verified',
             'client_timestamp': client_datetime,
             'otp_created_at': otp_created_at,
-            'otp_code': otp.get('random_number'),
             'otp_id': otp.get('otp_id'),
             'expires_at': otp.get('expires_at')
         }

@@ -185,23 +185,9 @@ class HybridCrypto:
             Decrypted JSON string
         """
         try:
-            # === DIAGNOSTIC LOGGING ===
-            import hashlib
-            logger.debug(f"=== PAYLOAD DECRYPTION DIAGNOSTICS ===")
-            logger.debug(f"payload_iv_b64 length: {len(payload_iv_b64)}")
-            logger.debug(f"encrypted_payload_b64 length: {len(encrypted_payload_b64)}")
-            logger.debug(f"payload_iv_b64 (first 50 chars): {payload_iv_b64[:50]}")
-            logger.debug(f"encrypted_payload_b64 (first 50 chars): {encrypted_payload_b64[:50]}")
-
             # Decode from base64
             payload_iv = base64.b64decode(payload_iv_b64)
             encrypted_payload = base64.b64decode(encrypted_payload_b64)
-
-            logger.debug(f"payload_iv decoded length: {len(payload_iv)} (expected: {self.AES_NONCE_SIZE})")
-            logger.debug(f"encrypted_payload decoded length: {len(encrypted_payload)}")
-            logger.debug(f"payload_iv hex: {payload_iv.hex()}")
-            logger.debug(f"encrypted_payload hex (first 32 bytes): {encrypted_payload[:32].hex()}")
-            logger.debug(f"encrypted_payload hex (last 32 bytes): {encrypted_payload[-32:].hex()}")
 
             if len(payload_iv) != self.AES_NONCE_SIZE:
                 raise HybridCryptoError(
@@ -215,12 +201,6 @@ class HybridCrypto:
             # Split ciphertext and tag
             ciphertext = encrypted_payload[:-self.AES_TAG_SIZE]
             auth_tag = encrypted_payload[-self.AES_TAG_SIZE:]
-
-            logger.debug(f"ciphertext length: {len(ciphertext)}")
-            logger.debug(f"auth_tag length: {len(auth_tag)} (expected: {self.AES_TAG_SIZE})")
-            logger.debug(f"auth_tag hex: {auth_tag.hex()}")
-            logger.debug(f"symmetric_key hash: {hashlib.sha256(symmetric_key).hexdigest()}")
-            logger.debug(f"========================================")
 
             # Decrypt using AES-256-GCM
             cipher = AES.new(symmetric_key, AES.MODE_GCM, nonce=payload_iv)
@@ -271,16 +251,17 @@ class HybridCrypto:
             Encrypted envelope dictionary
         """
         try:
-            # Generate client keypair if not provided
+            # Generate ephemeral keypair if not provided (never reuse static server key across responses)
             if client_private_key is None:
-                client_keys = self.key_pair.generate_secp256k1_keys()
-                client_private_key = client_keys.private_key
-                client_public_key = client_keys.public_key
+                client_private_key, client_public_key = self.key_pair.generate_ephemeral_secp256k1_keys()
             else:
-                # Derive public key from private key
-                from ecdsa import SigningKey, SECP256k1
-                sk = SigningKey.from_string(bytes.fromhex(client_private_key), curve=SECP256k1)
-                client_public_key = sk.get_verifying_key().to_string().hex()
+                from cryptography.hazmat.primitives.asymmetric import ec
+                sk = ec.derive_private_key(int(client_private_key, 16), ec.SECP256K1())
+                pub_nums = sk.public_key().public_numbers()
+                client_public_key = (
+                    pub_nums.x.to_bytes(32, "big").hex()
+                    + pub_nums.y.to_bytes(32, "big").hex()
+                )
 
             # Step 1: Generate random symmetric key
             symmetric_key = get_random_bytes(self.AES_KEY_SIZE)

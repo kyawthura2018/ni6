@@ -85,8 +85,13 @@ def _download_model_file() -> str:
 
     model_path = os.path.join(cache_dir, "hand_landmarker.task")
 
-    # Download if not exists (with file locking to prevent race conditions)
+    # Download if not exists (only when explicitly enabled via ALLOW_RUNTIME_WEIGHT_DOWNLOAD=true)
     if not os.path.exists(model_path):
+        if os.getenv("ALLOW_RUNTIME_WEIGHT_DOWNLOAD", "false").lower() != "true":
+            raise FileNotFoundError(
+                f"MediaPipe model not found at {model_path} and runtime downloads are disabled "
+                f"(set ALLOW_RUNTIME_WEIGHT_DOWNLOAD=true or run scripts/download_model_weights.sh)"
+            )
         logger = get_logger()
         logger.info(f"Downloading MediaPipe hand landmarker model to {model_path}")
         # Create a lock file
@@ -99,10 +104,13 @@ def _download_model_file() -> str:
                 # Double-check after acquiring lock (another process may have downloaded)
                 if not os.path.exists(model_path):
                     try:
-                        urllib.request.urlretrieve(model_url, model_path)
-                        logger.info("✅ Model download complete")
+                        from app.utils.ssrf_guard import safe_http_get_bytes
+                        data, _ = safe_http_get_bytes(model_url, max_bytes=50 * 1024 * 1024, allow_http=False)
+                        with open(model_path, "wb") as mf:
+                            mf.write(data)
+                        logger.info("Model download complete")
                     except Exception as e:
-                        logger.error(f"❌ Failed to download model: {e}")
+                        logger.error(f"Failed to download model: {e}")
                         raise
                 else:
                     logger.info(f"Model already downloaded by another process: {model_path}")

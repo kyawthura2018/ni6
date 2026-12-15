@@ -98,6 +98,12 @@ celerybeat.pid
 
 # Environments
 .env
+*.env
+!*.env.example
+!.env.example
+deploy/.env
+*.pem
+*.key
 .venv
 env/
 venv/
@@ -143,6 +149,13 @@ app/.cache/
 # - app/photoholmes/weights/ - PhotoHolmes forgery detection models
 # - app/models/spacy/ - spaCy NLP models
 # All copied separately in base Docker images to reduce layer size
+
+# Test data & reports
+app/tests/test_images/
+scripts/test_data/
+scripts/test_reports/
+scripts/test_logs/
+scripts/ni6_user_test.csv
 
 # IDE files
 .vscode/

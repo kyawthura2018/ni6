@@ -8,9 +8,12 @@ This module provides a unified verification flow for:
 
 from typing import Dict, Optional, List
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import asyncio
 import base64
+import hmac
 import os
+import tempfile
 
 from app.repositories.otp_repository import OTPRepository
 from app.repositories.face_biometrics_repository import FaceBiometricsRepository
@@ -119,7 +122,7 @@ class SelfieVerificationFlow:
                 extracted_otp = otp_result['otp']
                 mobile_number = otp_result.get('mobile_number')
                 identity_id = otp_result.get('identity_id')
-                self.logger.debug(f"OTP validation passed: {extracted_otp}, mobile: {mobile_number}, identity: {identity_id[:16] if identity_id else None}...")
+                self.logger.debug(f"OTP validation passed for identity: {identity_id[:16] if identity_id else None}...")
 
             # Step 2 & 3: Run PhotoHolmes and Face Extraction in PARALLEL for performance
             photoholmes_detections = None
@@ -164,7 +167,7 @@ class SelfieVerificationFlow:
 
             self.logger.info(
                 f"Selfie verification passed all checks "
-                f"(OTP: {extracted_otp}, anti-spoofing: {face_result['anti_spoofing_score']:.2f})"
+                f"(anti-spoofing: {face_result['anti_spoofing_score']:.2f})"
             )
 
             # Return success with all extracted data
@@ -213,11 +216,10 @@ class SelfieVerificationFlow:
             Dict with 'success', 'otp', 'mobile_number', 'identity_id', and 'error' keys
         """
         try:
-            # Extract OTP if not provided
-            extracted_otp = otp_code
-            if not extracted_otp:
-                otp_data = await self.otp_extractor.extract_otp_quick(selfie_bytes, filename)
-                extracted_otp = otp_data.get('otp')
+            # Always extract OTP from the selfie image via OCR (ignore filename and disallow
+            # bypassing OCR by supplying otp_code in the request).
+            otp_data = await self.otp_extractor.extract_otp_quick(selfie_bytes)
+            extracted_otp = otp_data.get('otp')
 
             if not extracted_otp:
                 return {
@@ -225,72 +227,64 @@ class SelfieVerificationFlow:
                     'otp': None,
                     'mobile_number': None,
                     'identity_id': None,
-                    'error': "OTP not found in selfie image or filename"
+                    'error': "OTP not found in selfie image"
                 }
 
-            # For recovery mode (public_key is None), use OTP validation flow
-            if public_key is None:
-                # Recovery mode: validate OTP by code and get mobile_number
-                # identity_id will come from face matching later
-                otp_valid, otp_error, mobile_number, otp_error_code = self.validation_service.validate_otp(
-                    extracted_otp
-                )
-
-                if not otp_valid:
-                    return {
-                        'success': False,
-                        'otp': None,
-                        'mobile_number': None,
-                        'identity_id': None,
-                        'error': otp_error,
-                        'error_code': otp_error_code
-                    }
-
-                self.logger.debug(f"OTP validation passed for recovery mode: {extracted_otp}, mobile: {mobile_number}")
-                # Note: We don't delete OTP in recovery mode since we don't have a public_key to look up
-
+            if otp_code is not None and not hmac.compare_digest(str(extracted_otp), str(otp_code)):
                 return {
-                    'success': True,
-                    'otp': extracted_otp,
-                    'mobile_number': mobile_number,
-                    'identity_id': None,  # Will be set from face matching
-                    'error': None,
-                    'error_code': None
+                    'success': False,
+                    'otp': None,
+                    'mobile_number': None,
+                    'identity_id': None,
+                    'error': "OTP validation failed - incorrect OTP",
+                    'error_code': DocumentErrorCode.SELFIE_OTP_INCORRECT
                 }
-            else:
-                # Normal mode: validate OTP against specific public_key
-                otp_valid, otp_error, otp_error_code = self.validation_service.validate_otp_against_database(
+
+            if public_key is None:
+                return {
+                    'success': False,
+                    'otp': None,
+                    'mobile_number': None,
+                    'identity_id': None,
+                    'error': "Public key is required for OTP validation",
+                    'error_code': DocumentErrorCode.SELFIE_OTP_NOT_FOUND
+                }
+
+            otp_valid, otp_error, otp_error_code, otp_record = (
+                self.validation_service.validate_and_consume_otp_against_database(
                     extracted_otp, public_key
                 )
+            )
 
-                if not otp_valid:
-                    return {
-                        'success': False,
-                        'otp': None,
-                        'mobile_number': None,
-                        'identity_id': None,
-                        'error': otp_error,
-                        'error_code': otp_error_code
-                    }
-
-                # Get mobile_number and identity_id from user_keys for consistency
-                from app.repositories.user_key_repository import UserKeyRepository
-                user_key_repo = UserKeyRepository()
-                user_key = user_key_repo.get_key_by_public_key(public_key)
-                mobile_number = user_key.get('mobile_number') if user_key else None
-                identity_id = user_key.get('user_identity_id') if user_key else None
-
-                # Note: OTP deletion is now handled AFTER user key creation
-                # in sequential_selfie_service.py to avoid authentication gap
-
+            if not otp_valid:
                 return {
-                    'success': True,
-                    'otp': extracted_otp,
-                    'mobile_number': mobile_number,
-                    'identity_id': identity_id,
-                    'error': None,
-                    'error_code': None
+                    'success': False,
+                    'otp': None,
+                    'mobile_number': None,
+                    'identity_id': None,
+                    'error': otp_error,
+                    'error_code': otp_error_code
                 }
+
+            # Get mobile_number and identity_id from user_keys, falling back to otp_record.mobile_number
+            from app.repositories.user_key_repository import UserKeyRepository
+            user_key_repo = UserKeyRepository()
+            user_key = user_key_repo.get_key_by_public_key(public_key)
+            mobile_number = (
+                user_key.get('mobile_number')
+                if user_key and user_key.get('mobile_number')
+                else (otp_record.get('mobile_number') if otp_record else None)
+            )
+            identity_id = user_key.get('user_identity_id') if user_key else None
+
+            return {
+                'success': True,
+                'otp': extracted_otp,
+                'mobile_number': mobile_number,
+                'identity_id': identity_id,
+                'error': None,
+                'error_code': None
+            }
 
         except Exception as e:
             return {
@@ -507,7 +501,34 @@ class SelfieVerificationFlow:
                     return SelfieVerificationResult(
                         success=False,
                         error="OTP not found for the provided public key",
-                        error_code=DocumentErrorCode.SELFIE_OTP_INCORRECT
+                        error_code=DocumentErrorCode.SELFIE_OTP_NOT_FOUND
+                    )
+
+                if otp_record.get('is_verified'):
+                    return SelfieVerificationResult(
+                        success=False,
+                        error="OTP already verified",
+                        error_code=DocumentErrorCode.SELFIE_OTP_ALREADY_VERIFIED
+                    )
+
+                expires_at = otp_record.get('expires_at')
+                if expires_at:
+                    if expires_at.tzinfo is None:
+                        expires_at = expires_at.replace(tzinfo=timezone.utc)
+                    if datetime.now(timezone.utc) > expires_at:
+                        return SelfieVerificationResult(
+                            success=False,
+                            error="OTP expired",
+                            error_code=DocumentErrorCode.SELFIE_OTP_EXPIRED
+                        )
+
+                attempts = otp_record.get('attempts') or 0
+                max_attempts = otp_record.get('max_attempts') or 3
+                if attempts >= max_attempts:
+                    return SelfieVerificationResult(
+                        success=False,
+                        error="Maximum OTP verification attempts exceeded",
+                        error_code=DocumentErrorCode.SELFIE_OTP_EXPIRED
                     )
 
                 # Get expected OTP from record
@@ -523,7 +544,7 @@ class SelfieVerificationFlow:
                 mobile_number = otp_record.get('mobile_number')
                 identity_id = otp_record.get('user_identity_id')
 
-                self.logger.info(f"Found OTP for public_key: {public_key[:16]}..., OTP: {expected_otp}")
+                self.logger.info(f"Found valid OTP record for public_key: {public_key[:16]}...")
             else:
                 # For testing without OTP
                 expected_otp = "255552"
@@ -546,10 +567,7 @@ class SelfieVerificationFlow:
             expected_gestures = [gesture1, gesture2, gesture3]
 
             self.logger.info(
-                f"Gesture OTP {expected_otp}: "
-                f"After {timing1}s show {gesture1} fingers, "
-                f"after reaction+1s gap+{timing2}s show {gesture2} fingers, "
-                f"after reaction+1s gap+{timing3}s show {gesture3} fingers"
+                f"Gesture challenge: {timing1}s->{gesture1}, {timing2}s->{gesture2}, {timing3}s->{gesture3}"
             )
 
             # Step 4: Calculate dynamic frame timestamps from OTP timing values
@@ -575,12 +593,19 @@ class SelfieVerificationFlow:
             )
             self.logger.info(f"Extracting frames at {frame_times}")
 
-            # Step 5: Extract frames at calculated timestamps using FFmpeg
-            import datetime
-            os.makedirs('/tmp', exist_ok=True)
-            tmp_path = os.path.join('/tmp', f'temp_video_{os.getpid()}_{datetime.datetime.now().timestamp()}.mp4')
-            with open(tmp_path, 'wb') as tmp:
+            # Step 5: Validate container magic bytes and extract frames via secure tempfile
+            from app.utils.video_utils import validate_video_magic_bytes
+            is_valid_video, fmt_or_err = validate_video_magic_bytes(video_bytes)
+            if not is_valid_video:
+                return SelfieVerificationResult(
+                    success=False,
+                    error=f"Invalid video container: {fmt_or_err}",
+                    error_code=DocumentErrorCode.SELFIE_INVALID_VIDEO_FORMAT
+                )
+
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp:
                 tmp.write(video_bytes)
+                tmp_path = tmp.name
 
             try:
                 metadata = get_video_metadata(tmp_path)
@@ -653,6 +678,8 @@ class SelfieVerificationFlow:
                     self.logger.warning(f"Gesture mismatch at frame {i+1}: expected {expected}, got {detected}")
 
             if not all_match:
+                if require_otp and public_key:
+                    self.otp_repository.consume_otp_for_public_key(public_key, "")
                 mismatch_detail = "; ".join(mismatches)
                 return SelfieVerificationResult(
                     success=False,
@@ -660,14 +687,23 @@ class SelfieVerificationFlow:
                     error_code=DocumentErrorCode.SELFIE_OTP_INCORRECT
                 )
 
+            if require_otp and public_key:
+                consumed, reason, _ = self.otp_repository.consume_otp_for_public_key(
+                    public_key, expected_otp
+                )
+                if not consumed:
+                    return SelfieVerificationResult(
+                        success=False,
+                        error=f"OTP validation failed: {reason}",
+                        error_code=DocumentErrorCode.SELFIE_OTP_INCORRECT
+                    )
+
             self.logger.info(f"All gestures matched: {finger_counts} == {expected_gestures}")
 
             # Step 8: Gesture matching IS the OTP validation (same as video_selfie_service.py)
-            # No need to call validate_otp() - we already validated by gesture matching
             # mobile_number and identity_id are already from the OTP record (from Step 2)
 
-            self.logger.info(f"Gesture OTP verification successful for {public_key[:16]}...")
-            self.logger.info(f"Using mobile_number: {mobile_number}, identity_id: {identity_id[:16] if identity_id else 'None'}...")
+            self.logger.info(f"Gesture OTP verification successful for {public_key[:16] if public_key else 'test'}...")
 
             # Step 9: Extract face from best frame using gesture timestamps
             # Use gesture display times for face extraction (when user is making gestures)
@@ -765,7 +801,7 @@ class SelfieVerificationFlow:
 
             self.logger.info(
                 f"Video selfie verification passed all checks "
-                f"(OTP: {expected_otp}, anti-spoofing: {face_result['anti_spoofing_score']:.2f})"
+                f"(anti-spoofing: {face_result['anti_spoofing_score']:.2f})"
             )
 
             # Return success with all extracted data

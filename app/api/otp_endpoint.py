@@ -1,11 +1,6 @@
-from typing import Optional
-from fastapi import APIRouter, status, Path, Body, Query, Request, HTTPException
-from pydantic import BaseModel, Field, field_validator
-from app.api.endpoint import Endpoint
-from app.dto import DataResponse, OTPResponse
+from fastapi import APIRouter, status, Body, Request, HTTPException
+from app import limiter
 from app.dto.otp import SignedOTPRequest, EncryptedOTPResponse
-from app.utils import HTTPExceptionHelper
-from app.services import otp_service
 from app.services.otp_service import OTPService
 from app.core.logger import get_logger
 
@@ -13,78 +8,15 @@ router = APIRouter(tags=["OTP"])
 logger = get_logger()
 
 
-class OTPRequest(BaseModel):
-    """Request body for OTP generation"""
-    mobile_number: str = Field(..., description="Mobile number WITH country code/prefix (e.g., +15551234567)")
-    public_key: str = Field(..., description="Client public key for OTP binding (security)")
-
-    @field_validator('mobile_number')
-    @classmethod
-    def normalize_mobile_number(cls, v: str) -> str:
-        """Normalize mobile number by removing spaces."""
-        return v.strip().replace(' ', '')
-
-
-@router.post(
-    Endpoint.OTP_NUMBER,
-    response_model=DataResponse[OTPResponse],
-    status_code=status.HTTP_200_OK,
-)
-async def generate_and_send_otp(
-    length: int = Path(...),
-    request: OTPRequest = Body(...),
-    http_request: Request = None,
-):
-    """
-    Generate an OTP code and send it via AWS SMS to the provided mobile number.
-
-    Args:
-        length: Length of the OTP code to generate
-        request: OTP request body containing:
-            - mobile_number: Mobile number with country code (e.g., +6512345678)
-            - public_key: Client's public key for security binding
-
-    Returns:
-        OTPResponse with confirmation (actual OTP not returned for security)
-
-    Note: OTP verification will be handled via selfie document processing where
-    the OTP is extracted from the image using OCR and validated against both
-    mobile_number and public_key for enhanced security.
-
-    Rate Limiting:
-    - 3 OTP requests per mobile number per 10 minutes
-    - Prevents SMS bombing attacks
-
-    **DEPRECATED:** Use /api/otp/ with SignedOTPRequest instead.
-    """
-    try:
-        # Apply rate limiting - use mobile_number if available, otherwise public_key
-        limiter = http_request.app.state.limiter if http_request else None
-        if limiter:
-            # Store mobile_number in request state for rate limiter key function
-            http_request.state.mobile_number = request.mobile_number
-            # Use mobile_number based rate limiting, fallback to public_key prefix
-            rate_limit_key = f"mobile:{request.mobile_number}" if request.mobile_number else f"key:{request.client_public_key[:16]}"
-            limiter._check_request_limit(http_request, lambda r: rate_limit_key, "3/10minutes")
-
-        result = await otp_service.generate_and_send_otp_via_sms(
-            length=length,
-            mobile_number=request.mobile_number,
-            client_public_key=request.public_key
-        )
-        return DataResponse[OTPResponse](data=result)
-    except Exception as e:
-        HTTPExceptionHelper.raise_for_exception(e)
-
-
 @router.post(
     "/api/otp/",
     response_model=EncryptedOTPResponse,
     status_code=status.HTTP_200_OK,
 )
+@limiter.limit("10/10minutes")
 async def request_signed_otp(
-    request: SignedOTPRequest = Body(...),
-    http_request: Request = None,
+    request: Request,
+    payload: SignedOTPRequest = Body(...),
 ):
     """
     Request OTP with signature verification and encrypted response.
@@ -96,7 +28,7 @@ async def request_signed_otp(
     - Creates user_identity_index and user_keys records
     - Returns encrypted OTP (hybrid encryption)
 
-    **Rate Limiting:** 3 requests per 10 minutes per mobile number or public key
+    **Rate Limiting:** 10 requests per 10 minutes per client IP
 
     **Request Body:**
     - client_public_key: Client's public key (hex)
@@ -126,45 +58,36 @@ async def request_signed_otp(
     - Use hybrid crypto: ECDH for key exchange, AES-256-GCM for payload
     """
     try:
-        # Apply rate limiting - use mobile_number if available, otherwise public_key
-        limiter = http_request.app.state.limiter if http_request else None
-        if limiter:
-            # Store mobile_number in request state for rate limiter key function
-            http_request.state.mobile_number = request.mobile_number
-            # Use mobile_number based rate limiting, fallback to public_key prefix
-            rate_limit_key = f"mobile:{request.mobile_number}" if request.mobile_number else f"key:{request.client_public_key[:16]}"
-            limiter._check_request_limit(http_request, lambda r: rate_limit_key, "3/10minutes")
-
         # Create OTP service
         otp = OTPService()
 
         # Process signed OTP request
         result = await otp.process_signed_request(
-            client_public_key=request.client_public_key,
-            mobile_number=request.mobile_number,
-            country_code=request.country_code,
-            secret_share=request.secret_share,
-            secret_share_encrypted=request.secret_share_encrypted,
-            timestamp=request.timestamp,
-            signature_r=request.signature.r,
-            signature_s=request.signature.s,
-            target_server_public_key=request.target_server_public_key,
-            otp_length=request.otp_length,
-            generate_otp=request.generate_otp,
-            gesture_mode=request.gesture_mode,
-            device_id=request.device_id,
-            api_url=request.api_url
+            client_public_key=payload.client_public_key,
+            mobile_number=payload.mobile_number,
+            country_code=payload.country_code,
+            secret_share=payload.secret_share,
+            secret_share_encrypted=payload.secret_share_encrypted,
+            timestamp=payload.timestamp,
+            signature_r=payload.signature.r,
+            signature_s=payload.signature.s,
+            target_server_public_key=payload.target_server_public_key,
+            otp_length=payload.otp_length,
+            generate_otp=payload.generate_otp,
+            gesture_mode=payload.gesture_mode,
+            device_id=payload.device_id,
+            api_url=payload.api_url
         )
 
         if result['success']:
-            if request.mobile_number:
+            if payload.mobile_number:
                 logger.info(
-                    f"Signed OTP request processed for {request.mobile_number}, "
+                    f"Signed OTP request processed for {payload.mobile_number}, "
                     f"user_identity_id: {result.get('user_identity_id')}"
                 )
             else:
                 logger.info(
-                    f"Signed OTP request processed for {request.client_public_key[:16]}..., "
+                    f"Signed OTP request processed for {payload.client_public_key[:16]}..., "
                     f"user_identity_id: {result.get('user_identity_id')}"
                 )
             return EncryptedOTPResponse(**result['encrypted_response'])
@@ -177,10 +100,10 @@ async def request_signed_otp(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error processing signed OTP request: {str(e)}")
+        logger.error(f"Error processing signed OTP request: {type(e).__name__}: {str(e)}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to process OTP request: {str(e)}"
+            detail="Failed to process OTP request"
         )
 
 
@@ -189,9 +112,10 @@ async def request_signed_otp(
     response_model=EncryptedOTPResponse,
     status_code=status.HTTP_200_OK,
 )
+@limiter.limit("10/10minutes")
 async def request_recovery_otp(
-    request: SignedOTPRequest = Body(...),
-    http_request: Request = None,
+    request: Request,
+    payload: SignedOTPRequest = Body(...),
 ):
     """
     Generate and send OTP for recovery flow (temporary key).
@@ -209,40 +133,31 @@ async def request_recovery_otp(
     Response model: EncryptedOTPResponse
     """
     try:
-        # Apply rate limiting - use mobile_number if available, otherwise public_key
-        limiter = http_request.app.state.limiter if http_request else None
-        if limiter:
-            # Store mobile_number in request state for rate limiter key function
-            http_request.state.mobile_number = request.mobile_number
-            # Use mobile_number based rate limiting, fallback to public_key prefix
-            rate_limit_key = f"mobile:{request.mobile_number}" if request.mobile_number else f"key:{request.client_public_key[:16]}"
-            limiter._check_request_limit(http_request, lambda r: rate_limit_key, "3/10minutes")
-
         # Create OTP service
         otp = OTPService()
 
         # Process recovery OTP request (no user_keys insert)
         result = await otp.process_recovery_request(
-            client_public_key=request.client_public_key,
-            mobile_number=request.mobile_number,
-            country_code=request.country_code,
-            timestamp=request.timestamp,
-            signature_r=request.signature.r,
-            signature_s=request.signature.s,
-            target_server_public_key=request.target_server_public_key,
-            otp_length=request.otp_length,
-            generate_otp=request.generate_otp,
-            gesture_mode=request.gesture_mode
+            client_public_key=payload.client_public_key,
+            mobile_number=payload.mobile_number,
+            country_code=payload.country_code,
+            timestamp=payload.timestamp,
+            signature_r=payload.signature.r,
+            signature_s=payload.signature.s,
+            target_server_public_key=payload.target_server_public_key,
+            otp_length=payload.otp_length,
+            generate_otp=payload.generate_otp,
+            gesture_mode=payload.gesture_mode
         )
 
         if result['success']:
-            if request.mobile_number:
+            if payload.mobile_number:
                 logger.info(
-                    f"Recovery OTP request processed for {request.mobile_number}"
+                    f"Recovery OTP request processed for {payload.mobile_number}"
                 )
             else:
                 logger.info(
-                    f"Recovery OTP request processed for {request.client_public_key[:16]}..."
+                    f"Recovery OTP request processed for {payload.client_public_key[:16]}..."
                 )
             return EncryptedOTPResponse(**result['encrypted_response'])
         else:
@@ -254,34 +169,8 @@ async def request_recovery_otp(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error processing recovery OTP request: {str(e)}")
+        logger.error(f"Error processing recovery OTP request: {type(e).__name__}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to process recovery OTP request: {str(e)}"
+            detail="Failed to process recovery OTP request"
         )
-
-
-@router.get(
-    "/api/otp/legacy/{length}",
-    response_model=DataResponse[OTPResponse],
-    status_code=status.HTTP_200_OK,
-)
-async def generate_legacy_otp(
-    length: int = Path(...),
-    email: str = Query(..., description="Email address (legacy mode)")
-):
-    """
-    Legacy OTP generation endpoint (for backward compatibility).
-
-    Args:
-        length: Length of the OTP code to generate
-        email: Email address for legacy OTP generation
-
-    Returns:
-        OTPResponse with generated code (legacy mode - not sent via SMS)
-    """
-    try:
-        result = await otp_service.get_random_number(length, email)
-        return DataResponse[OTPResponse](data=result)
-    except Exception as e:
-        HTTPExceptionHelper.raise_for_exception(e)

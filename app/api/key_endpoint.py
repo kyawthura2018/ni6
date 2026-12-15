@@ -1,12 +1,8 @@
-from fastapi import APIRouter, Path, status, HTTPException, Request
+from fastapi import APIRouter, Body, status, HTTPException, Request
 
+from app import limiter
 from app.api.endpoint import Endpoint
-from app.dto import (
-    DataResponse,
-    PublicKeyResponse,
-    UserShareKeyRequest
-)
-from app.dto.key import UserShareKeyResponse
+from app.dto import DataResponse, PublicKeyResponse
 from app.dto.add_device_key import (
     AddDeviceKeyRequest,
     AddDeviceKeyResponse
@@ -30,29 +26,6 @@ async def get_server_public_key():
         return DataResponse[PublicKeyResponse](data=result)
     except Exception as exe:
         http_exception_helper.raise_for_exception(exe)
-
-@router.post(Endpoint.CREATE_KEY,
-             response_model=DataResponse[UserShareKeyResponse],
-             status_code=status.HTTP_201_CREATED)
-async def create_key(request: UserShareKeyRequest, http_request: Request = None):
-    """
-    Create a new user key with rate limiting.
-
-    Rate Limiting:
-    - 10 key creation requests per IP per hour
-    - Prevents user enumeration and database pollution
-    """
-    try:
-        # Apply rate limiting per IP
-        limiter = http_request.app.state.limiter if http_request else None
-        if limiter:
-            limiter._check_request_limit(http_request, None, "10/hour")
-
-        result = await key_service.create_key(request)
-        return DataResponse[UserShareKeyResponse](data=result)
-    except Exception as exe:
-        http_exception_helper.raise_for_exception(exe)
-
 
 @router.post(
     "/device-key/add",
@@ -82,9 +55,10 @@ async def create_key(request: UserShareKeyRequest, http_request: Request = None)
     They sign the new public key (from Device B) with Device A's private key.
     """
 )
+@limiter.limit("20/hour")
 async def add_device_key(
-    request: AddDeviceKeyRequest,
-    http_request: Request = None
+    request: Request,
+    payload: AddDeviceKeyRequest = Body(...)
 ) -> DataResponse[AddDeviceKeyResponse]:
     """
     Add a new device key for a verified user.
@@ -97,11 +71,6 @@ async def add_device_key(
     - Prevents device spam and account takeover attempts
     """
     try:
-        # Apply rate limiting per IP
-        limiter = http_request.app.state.limiter if http_request else None
-        if limiter:
-            limiter._check_request_limit(http_request, None, "20/hour")
-
         # Initialize services
         from app.repositories.user_key_repository import UserKeyRepository
         from app.services.verification_state_service import VerificationStateService
@@ -115,10 +84,10 @@ async def add_device_key(
 
         # Add device key
         result = await device_key_service.add_device_key(
-            new_public_key=request.new_public_key,
-            secret_share=request.secret_share,
-            signature_r=request.signature.r,
-            signature_s=request.signature.s
+            new_public_key=payload.new_public_key,
+            secret_share=payload.secret_share,
+            signature_r=payload.signature.r,
+            signature_s=payload.signature.s
         )
 
         # Build response
@@ -139,8 +108,8 @@ async def add_device_key(
         )
     except Exception as e:
         # Unexpected errors
-        logger.error(f"Unexpected error in add_device_key: {str(e)}")
+        logger.error(f"Unexpected error in add_device_key: {type(e).__name__}: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to add device key: {str(e)}"
+            detail="Failed to add device key"
         )

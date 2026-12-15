@@ -1,0 +1,9 @@
+# SHA-256 checksums for verified local model weights.
+# Add entries in `sha256  relative/path/to/file` format as weights are pinned.
+a5eb02e1843f19b5386b953cc4c9f011c3f985d0ee2bb9819eea9a142099bec0  app/deepface/.deepface/weights/2.7_80x80_MiniFASNetV2.pth
+84ee1d37d96894d5e82de5a57df044ef80a58be2b218b5ed7cdfd875ec2f5990  app/deepface/.deepface/weights/4_0_0_80x80_MiniFASNetV1SE.pth
+3f76b5117a9ca574d536af8199e6720089eb4ad3dc7e93534496d88265de864f  app/deepface/.deepface/weights/facenet512_weights.h5
+ecb2393a89da3dd3d6796ad86660e298f62a0c8ae7578d92eb6af14e0bb93adf  app/deepface/.deepface/weights/retinaface.h5
+759266b9614d0fd5d65b97bf716818b746cc77ab5944c7bffc937c6ba9455d8c  app/deepface/.deepface/weights/vgg_face_weights.h5
+44410d63084e27ab2793e34f98851f76035255851e7a46fcd36d19296845b815  app/models/finbert/model.safetensors
+fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1  app/models/mediapipe/hand_landmarker.task

@@ -14,6 +14,22 @@ class UserIdentityRepository(BaseRepository):
     def __init__(self):
         super().__init__('user_identity_index')
 
+    @staticmethod
+    def _encrypt_at_rest(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        from app.core.key_injection.key_injection_manager import key_injection_manager
+        return key_injection_manager.encrypt_data(value)
+
+    @staticmethod
+    def _decrypt_at_rest(value: Optional[str]) -> Optional[str]:
+        if value is None or not isinstance(value, str):
+            return value
+        if not value.startswith(("nacl_v2:", "nacl_v1:")):
+            return value
+        from app.core.key_injection.key_injection_manager import key_injection_manager
+        return key_injection_manager.decrypt_data(value)
+
     def create_empty_identity(self) -> Optional[str]:
         """
         Create an empty user identity record with just a UUID.
@@ -116,10 +132,11 @@ class UserIdentityRepository(BaseRepository):
         """
 
         try:
+            encrypted_full_name = self._encrypt_at_rest(full_name)
             with get_db_connection_context() as conn:
                 with conn.cursor(buffered=True) as cursor:
                     cursor.execute(query, (
-                        full_name,
+                        encrypted_full_name,
                         pii_encrypted,
                         passport_expiry_date,
                         user_identity_id
@@ -205,7 +222,7 @@ class UserIdentityRepository(BaseRepository):
         """
 
         params = {
-            'full_name': full_name,
+            'full_name': self._encrypt_at_rest(full_name),
             'pii_data_encrypted': pii_encrypted,
             'passport_expiry_date': passport_expiry_date,
             'bank_statement_date': bank_statement_date
@@ -225,6 +242,8 @@ class UserIdentityRepository(BaseRepository):
                         WHERE id = LAST_INSERT_ID()
                     """)
                     result = cursor.fetchone()
+                    if result and result.get('full_name'):
+                        result['full_name'] = self._decrypt_at_rest(result['full_name'])
 
                     logger.info(
                         f"Created user identity for passport: {passport_country}/{passport_number[:4]}****"
@@ -265,6 +284,11 @@ class UserIdentityRepository(BaseRepository):
                     result = cursor.fetchone()
 
                     if result:
+                        if result.get('full_name'):
+                            try:
+                                result['full_name'] = self._decrypt_at_rest(result['full_name'])
+                            except Exception:
+                                pass
                         # With ECIES, server cannot decrypt - return encrypted envelope for client-side decryption
                         if result.get('pii_data_encrypted'):
                             try:
@@ -304,9 +328,10 @@ class UserIdentityRepository(BaseRepository):
         """
 
         try:
+            encrypted_wc = self._encrypt_at_rest(dumps_datetime(worldcheck_result))
             with get_db_connection_context() as conn:
                 with conn.cursor() as cursor:
-                    cursor.execute(query, (dumps_datetime(worldcheck_result), user_identity_id))
+                    cursor.execute(query, (encrypted_wc, user_identity_id))
                     conn.commit()
                     logger.info(f"Updated World Check result for user identity: {user_identity_id}")
                     return cursor.rowcount > 0
@@ -338,9 +363,10 @@ class UserIdentityRepository(BaseRepository):
         """
 
         try:
+            encrypted_osint = self._encrypt_at_rest(dumps_datetime(osint_result))
             with get_db_connection_context() as conn:
                 with conn.cursor() as cursor:
-                    cursor.execute(query, (dumps_datetime(osint_result), user_identity_id))
+                    cursor.execute(query, (encrypted_osint, user_identity_id))
                     conn.commit()
                     risk_score = osint_result.get('overall_risk_score', 0)
                     risk_category = osint_result.get('risk_category', 'UNKNOWN')
@@ -603,6 +629,32 @@ class UserIdentityRepository(BaseRepository):
                     return cursor.rowcount > 0
         except MySQLError as e:
             logger.error(f"Error setting verification_state for user {user_identity_id}: {e}")
+            return False
+
+    def update_bank_statement_date(
+        self, user_identity_id: str, bank_statement_date: Optional[date]
+    ) -> bool:
+        """
+        Persist bank statement issue/period date on user_identity_index.
+        """
+        from app.core.db.database import get_db_connection_context
+        if bank_statement_date is None:
+            return False
+
+        query = """
+            UPDATE user_identity_index
+            SET bank_statement_date = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+        """
+        try:
+            with get_db_connection_context() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(query, (bank_statement_date, user_identity_id))
+                    conn.commit()
+                    return cursor.rowcount > 0
+        except MySQLError as e:
+            logger.error(f"Error updating bank_statement_date for user {user_identity_id}: {e}")
             return False
 
     def cleanup_abandoned_flows(self, hours_old: int = 168) -> dict:

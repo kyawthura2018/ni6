@@ -20,6 +20,7 @@ Runs on every instance that has shadow rows, regardless of LLM role.
 """
 
 import asyncio
+import json
 import threading
 from collections import defaultdict
 from typing import Dict, List
@@ -65,10 +66,19 @@ class ShadowJobRecoveryService:
             self.logger.info("Shadow job recovery: no pending replicated jobs")
             return
 
-        # Group by the server that owns each job so one HTTP call resolves many
+        known_peers = {u.rstrip("/") for u in instance_config.get_peer_urls() if u}
         by_server: Dict[str, List[str]] = defaultdict(list)
         for job in shadow_jobs:
+            srv = (job.processing_server or "").rstrip("/")
+            if srv not in known_peers:
+                self.logger.warning(
+                    f"Skipping shadow recovery for job {job.id}: untrusted processing_server"
+                )
+                continue
             by_server[job.processing_server].append(job.id)
+
+        if not by_server:
+            return
 
         self.logger.info(
             f"Shadow job recovery: resolving {len(shadow_jobs)} job(s) across "
@@ -94,15 +104,20 @@ class ShadowJobRecoveryService:
             handle_job_result_event, handle_job_failed_event
         )
 
+        body_bytes = json.dumps({"job_ids": job_ids}, separators=(",", ":")).encode("utf-8")
         headers = InternalSignature.create_signature_headers(
             self.server_private_key,
-            self.server_public_key
+            self.server_public_key,
+            method="POST",
+            path="/api/internal/jobs/status",
+            body_bytes=body_bytes,
         )
+        headers["Content-Type"] = "application/json"
 
         try:
             response = await client.post(
                 f"{server_url.rstrip('/')}/api/internal/jobs/status",
-                json={"job_ids": job_ids},
+                content=body_bytes,
                 headers=headers,
                 timeout=float(instance_config.job_replication_timeout)
             )

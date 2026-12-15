@@ -336,7 +336,7 @@ class AdaptiveCFANet(BaseTorchMethod):
                 return
 
             logger.info(f"=> loading weights from {weights_path}")
-            checkpoint = torch.load(weights_path, map_location=self.device)
+            checkpoint = torch.load(weights_path, map_location=self.device, weights_only=True)
 
             # Handle different checkpoint formats
             if isinstance(checkpoint, dict):

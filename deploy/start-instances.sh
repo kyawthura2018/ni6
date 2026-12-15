@@ -3,7 +3,7 @@
 # Localhost Deployment Script for 3 OSINT Instances
 # This script starts 3 instances on ports 12410, 12411, 12412
 
-set -e
+set -euo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -24,11 +24,15 @@ if [ -f "$ENV_FILE" ]; then
     source "$ENV_FILE"
 fi
 
-# Database configuration (with defaults if not in .env)
-DB_HOST="${DB_HOST:-localhost}"
+# Database configuration (require DB_PASSWORD instead of hardcoded fallback)
+DB_HOST="${DB_HOST:-127.0.0.1}"
 DB_PORT="${DB_PORT:-3306}"
 DB_USER="${DB_USER:-osint_user}"
-DB_PASSWORD="${DB_PASSWORD:-osint_password}"
+DB_PASSWORD="${DB_PASSWORD:-}"
+if [ -z "$DB_PASSWORD" ]; then
+    echo -e "\033[0;31m[ERROR]\033[0m DB_PASSWORD must be set in deploy/.env or environment" >&2
+    exit 1
+fi
 
 # Hardcoded instance configuration
 INSTANCE_PORTS=(12410 12411 12412)
@@ -106,17 +110,21 @@ compute_keys() {
     print_info "Computing deterministic keys for 3 instances..."
 
     cd "$PROJECT_ROOT"
-    # Get space-separated seeds and public keys from Python
-    eval $(poetry run python3 deploy/compute_keys.py)
-
-    # Convert space-separated strings to arrays
-    GENERATED_SEEDS=($GENERATED_SEEDS)
-    GENERATED_PUBLIC_KEYS=($GENERATED_PUBLIC_KEYS)
+    GENERATED_SEEDS=()
+    GENERATED_PUBLIC_KEYS=()
+    while IFS='=' read -r key val; do
+        val="${val%\"}"
+        val="${val#\"}"
+        case "$key" in
+            GENERATED_SEEDS) read -r -a GENERATED_SEEDS <<< "$val" ;;
+            GENERATED_PUBLIC_KEYS) read -r -a GENERATED_PUBLIC_KEYS <<< "$val" ;;
+        esac
+    done < <(poetry run python3 deploy/compute_keys.py)
 
     print_success "Keys computed successfully"
-    print_info "  Instance 1: SEED=${GENERATED_SEEDS[0]:0:20}... PUBKEY=${GENERATED_PUBLIC_KEYS[0]:0:32}..."
-    print_info "  Instance 2: SEED=${GENERATED_SEEDS[1]:0:20}... PUBKEY=${GENERATED_PUBLIC_KEYS[1]:0:32}..."
-    print_info "  Instance 3: SEED=${GENERATED_SEEDS[2]:0:20}... PUBKEY=${GENERATED_PUBLIC_KEYS[2]:0:32}..."
+    print_info "  Instance 1: PUBKEY=${GENERATED_PUBLIC_KEYS[0]:0:32}..."
+    print_info "  Instance 2: PUBKEY=${GENERATED_PUBLIC_KEYS[1]:0:32}..."
+    print_info "  Instance 3: PUBKEY=${GENERATED_PUBLIC_KEYS[2]:0:32}..."
 }
 
 # Function to start an instance
@@ -166,7 +174,7 @@ start_instance() {
     print_info "Starting $name on port $port (Database: $db_name)"
     echo ""
     echo -e "${YELLOW}Environment Variables for $name:${NC}"
-    echo -e "  ${BLUE}SEED:${NC}                $unique_key"
+    echo -e "  ${BLUE}SEED:${NC}                [redacted] (${unique_key:0:6}...)"
     echo -e "  ${BLUE}INSTANCE_URL:${NC}        $this_instance_url"
     echo -e "  ${BLUE}PEER_INSTANCES:${NC}      $peer_instances"
     echo -e "  ${BLUE}PEER_PUBLIC_KEYS:${NC}    $peer_public_keys"
@@ -175,6 +183,7 @@ start_instance() {
     cd "$PROJECT_ROOT"
 
     # Start the instance in background with environment variables
+    touch "$log_file" && chmod 600 "$log_file"
     nohup env \
         INSTANCE_ID=$instance_id \
         INSTANCE_NAME="$name" \
@@ -200,6 +209,7 @@ start_instance() {
 
     local pid=$!
     echo $pid >> "$PIDS_FILE"
+    chmod 600 "$PIDS_FILE"
 
     print_success "$name started with PID: $pid (Port: $port, DB: $db_name)"
 

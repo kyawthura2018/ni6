@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -174,7 +174,11 @@ if [ "$SKIP_BUILD" = false ]; then
     elif [ "$PULL_BASE" = true ] || ! podman image exists "localhost/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"; then
         echo -e "${YELLOW}Step 1a: Pulling base image ${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG} (${PLATFORM})...${NC}"
         check_registry_tunnel
-        podman pull --tls-verify=false --arch amd64 "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"
+        TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-true}"
+        if [[ "$REGISTRY_INTERNAL" == host.containers.internal:* || "$REGISTRY_INTERNAL" == 127.0.0.1:* || "$REGISTRY_INTERNAL" == localhost:* ]]; then
+            TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-false}"
+        fi
+        podman pull "$TLS_FLAG" --arch amd64 "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"
         podman tag "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}" "localhost/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"
         podman rmi "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}" >/dev/null 2>&1 || true
         echo -e "${GREEN}Base image ready as localhost/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}${NC}"
@@ -185,7 +189,11 @@ if [ "$SKIP_BUILD" = false ]; then
     if [ "$PUSH_BASE" = true ]; then
         echo -e "${YELLOW}Pushing base image to ${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}...${NC}"
         check_registry_tunnel
-        podman push --tls-verify=false \
+        TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-true}"
+        if [[ "$REGISTRY_INTERNAL" == host.containers.internal:* || "$REGISTRY_INTERNAL" == 127.0.0.1:* || "$REGISTRY_INTERNAL" == localhost:* ]]; then
+            TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-false}"
+        fi
+        podman push "$TLS_FLAG" \
             "localhost/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}" \
             "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"
         echo -e "${GREEN}Base image push completed successfully${NC}"
@@ -208,7 +216,11 @@ else
     if [ "$PUSH_BASE" = true ]; then
         echo -e "${YELLOW}Pushing base image to ${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}...${NC}"
         check_registry_tunnel
-        podman push --tls-verify=false \
+        TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-true}"
+        if [[ "$REGISTRY_INTERNAL" == host.containers.internal:* || "$REGISTRY_INTERNAL" == 127.0.0.1:* || "$REGISTRY_INTERNAL" == localhost:* ]]; then
+            TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-false}"
+        fi
+        podman push "$TLS_FLAG" \
             "localhost/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}" \
             "${REGISTRY_INTERNAL}/${BASE_IMAGE_NAME}:${BASE_IMAGE_TAG}"
         echo -e "${GREEN}Base image push completed successfully${NC}"
@@ -226,7 +238,11 @@ if [ "$SKIP_PUSH" = false ]; then
 
     echo -e "${YELLOW}Step 3: Pushing to registry ${REGISTRY_INTERNAL}...${NC}"
     check_registry_tunnel
-    podman push --tls-verify=false \
+    TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-true}"
+    if [[ "$REGISTRY_INTERNAL" == host.containers.internal:* || "$REGISTRY_INTERNAL" == 127.0.0.1:* || "$REGISTRY_INTERNAL" == localhost:* ]]; then
+        TLS_FLAG="--tls-verify=${REGISTRY_TLS_VERIFY:-false}"
+    fi
+    podman push "$TLS_FLAG" \
         "localhost/${APP_NAME}:${IMAGE_TAG}" \
         "${REGISTRY_INTERNAL}/${APP_NAME}:${IMAGE_TAG}"
     echo -e "${GREEN}Push completed successfully${NC}"
@@ -270,7 +286,7 @@ if [ "$RUN_LOCAL" = true ]; then
         ENV_ARGS+=(--env-file "${PROJECT_ROOT}/.env")
     fi
     podman run -i --rm --platform "${PLATFORM}" \
-        -p "${APP_PORT}:${APP_PORT}" \
+        -p "127.0.0.1:${APP_PORT}:${APP_PORT}" \
         "${ENV_ARGS[@]}" \
         "${APP_NAME}:${IMAGE_TAG}"
 fi

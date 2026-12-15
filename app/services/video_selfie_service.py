@@ -9,7 +9,7 @@ import time
 import uuid
 import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
 import numpy as np
@@ -123,14 +123,41 @@ class VideoSelfieService:
                 start_time=start_time,
             )
 
-        self.logger.info(f"Found OTP record for public_key: {client_public_key[:16]}...")
+        if otp_record.get('is_verified'):
+            return self._error_response(
+                job_id=job_id,
+                error="OTP has already been used",
+                start_time=start_time,
+            )
+
+        expires_at = otp_record.get('expires_at')
+        if expires_at:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > expires_at:
+                return self._error_response(
+                    job_id=job_id,
+                    error="OTP has expired. Please request a new OTP",
+                    start_time=start_time,
+                )
+
+        attempts = otp_record.get('attempts') or 0
+        max_attempts = otp_record.get('max_attempts') or 3
+        if attempts >= max_attempts:
+            return self._error_response(
+                job_id=job_id,
+                error="Maximum OTP verification attempts exceeded",
+                start_time=start_time,
+            )
+
+        self.logger.info(f"Found valid OTP record for public_key: {client_public_key[:16]}...")
         # Note: user_identity_id will be created after verification (like SequentialSelfieService)
         user_identity_id = None
 
         # Step 2: Get expected OTP from record
         expected_otp = otp_record.get('random_number')
         if not expected_otp or len(expected_otp) != 6:
-            self.logger.error(f"Invalid gesture OTP format: {expected_otp}")
+            self.logger.error("Invalid gesture OTP format")
             return self._error_response(
                 job_id=job_id,
                 error=f"Invalid gesture OTP format: expected 6 digits, got {len(expected_otp) if expected_otp else 0}",
@@ -147,13 +174,10 @@ class VideoSelfieService:
         timing3 = int(expected_otp[4])  # Digit 5: delay after second gesture (seconds)
         gesture3 = int(expected_otp[5])  # Digit 6: expected finger count (1-5)
 
-        otp_code = expected_otp  # For use in logging and face extraction
+        otp_code = expected_otp
 
         self.logger.info(
-            f"Gesture OTP {expected_otp}: "
-            f"After {timing1}s show {gesture1} fingers, "
-            f"after reaction+1s gap+{timing2}s show {gesture2} fingers, "
-            f"after reaction+1s gap+{timing3}s show {gesture3} fingers"
+            f"Gesture challenge: {timing1}s->{gesture1}, {timing2}s->{gesture2}, {timing3}s->{gesture3}"
         )
 
         # Step 3: Process video and verify gestures
@@ -167,6 +191,8 @@ class VideoSelfieService:
             )
 
             if not video_result.result:
+                if "Gesture verification failed" in (video_result.error or ""):
+                    self.otp_repository.consume_otp_for_public_key(client_public_key, "")
                 return self._error_response(
                     job_id=job_id,
                     error=video_result.error,
@@ -175,6 +201,16 @@ class VideoSelfieService:
                     other_checks=video_result.other_checks,
                     video_metadata=video_result.video_metadata,
                     gesture_transitions=video_result.gesture_transitions,
+                )
+
+            consumed, reason, _ = self.otp_repository.consume_otp_for_public_key(
+                client_public_key, expected_otp
+            )
+            if not consumed:
+                return self._error_response(
+                    job_id=job_id,
+                    error=f"OTP validation failed: {reason}",
+                    start_time=start_time,
                 )
 
             # Step 4: OTP verification successful (already done in _process_video_and_verify_gestures)
@@ -213,7 +249,9 @@ class VideoSelfieService:
                 from app.repositories.face_biometrics_repository import DuplicateFaceError
                 try:
                     duplicate_check = self.face_biometrics_repo.check_duplicate_embedding(
-                        face_embedding=face_embedding
+                        face_embedding=face_embedding,
+                        distance_threshold=0.30,
+                        model_name=get_model_name(),
                     )
 
                     if duplicate_check:
@@ -229,7 +267,21 @@ class VideoSelfieService:
                                 user_identity_id = matched_user_identity_id
                                 self.logger.info(f"Video selfie resubmission detected for user: {user_identity_id[:16]}...")
                             else:
-                                # Different device (public_key) but same face - MULTI-DEVICE LINK
+                                # Different device (public_key) but same face - require registered mobile match
+                                existing_keys = self.user_key_repository.get_keys_by_identity_id(
+                                    matched_user_identity_id
+                                )
+                                registered_mobiles = {
+                                    k.get('mobile_number') for k in existing_keys if k.get('mobile_number')
+                                }
+                                if registered_mobiles and otp_record.get('mobile_number') not in registered_mobiles:
+                                    self.otp_repository.delete_otp_by_public_key(client_public_key)
+                                    return self._error_response(
+                                        job_id=job_id,
+                                        error="Duplicate face detected - registered phone number mismatch",
+                                        start_time=start_time,
+                                        extracted_data=video_result.extracted_data,
+                                    )
                                 is_multi_device_link = True
                                 user_identity_id = matched_user_identity_id
                                 self.logger.info(
@@ -333,39 +385,30 @@ class VideoSelfieService:
 
                 if not moved:
                     self.logger.error(f"Failed to move pending key to user_keys for {client_public_key[:16]}...")
-                    # Fallback: Try to create from otp_record data (for backward compatibility)
-                    self.logger.info(f"Fallback: Creating user_keys from otp_record data for {client_public_key[:16]}...")
-                    key_data = {
-                        'mobile_number': otp_record.get('mobile_number'),
-                        'country_code': otp_record.get('country_code'),
-                        'user_public_key': client_public_key,
-                        'encrypted_secret_share': otp_record.get('encrypted_secret_share'),
-                        'user_identity_id': user_identity_id
-                    }
-                    self.user_key_repository.create_key(key_data)
-                    pending_key_repo.delete_pending_key(client_public_key)
+                    return self._error_response(
+                        job_id=job_id,
+                        error="Failed to create user account. Please try the verification process again.",
+                        start_time=start_time,
+                        extracted_data=video_result.extracted_data,
+                    )
 
-            self.logger.info(f"✅ Moved pending key to user_keys for public_key: {client_public_key[:16]}...")
+            self.logger.info(f"Moved pending key to user_keys for public_key: {client_public_key[:16]}...")
 
-            # Step 10: Mark OTP as verified (but DON'T delete yet - wait for user key creation)
-            if otp_code and otp_record.get('mobile_number'):
-                self.otp_repository.mark_otp_verified(otp_record['mobile_number'])
+            # Step 10: Broadcast OTP verification AFTER user key creation
+            if otp_code and self.otp_broadcast_service:
+                try:
+                    asyncio.create_task(
+                        self.otp_broadcast_service.broadcast_otp_verified(client_public_key)
+                    )
+                except Exception as sync_error:
+                    self.logger.error(f"Failed to broadcast OTP verification: {sync_error}")
 
-                # Broadcast verification to peer instances
-                if self.otp_broadcast_service:
-                    try:
-                        asyncio.create_task(self.otp_broadcast_service.broadcast_otp_verified(otp_record['mobile_number']))
-                    except Exception as sync_error:
-                        self.logger.error(f"Failed to broadcast OTP verification: {sync_error}")
-
-            # Step 10.5: Delete OTP AFTER user key is successfully created
-            # This prevents the authentication gap where OTP is deleted but user_key doesn't exist yet
-            if otp_record.get('mobile_number'):
-                deleted = self.otp_repository.delete_otp(otp_record['mobile_number'])
-                if deleted:
-                    self.logger.info(f"✅ OTP deleted AFTER user key creation for mobile: {otp_record['mobile_number']}")
-                else:
-                    self.logger.warning(f"Failed to delete OTP for mobile: {otp_record['mobile_number']}")
+            # Step 10.5: Delete OTP AFTER user key is successfully created (scoped by public_key)
+            deleted = self.otp_repository.delete_otp_by_public_key(client_public_key)
+            if deleted:
+                self.logger.info(f"OTP deleted AFTER user key creation for {client_public_key[:16]}...")
+            else:
+                self.logger.warning(f"Failed to delete OTP for {client_public_key[:16]}...")
 
             # Step 11: Increment verification state (0 -> 1) and sequence_no (0 -> 1)
             # ONLY if this is the first submission for this device
@@ -386,9 +429,10 @@ class VideoSelfieService:
                     sequence_no=new_seq
                 )
 
-                # Update user_identity_index (overall identity state) to match
-                self.user_identity_repository.set_verification_state(user_identity_id, new_state)
-                self.user_identity_repository.set_sequence_no(user_identity_id, new_seq)
+                # Update user_identity_index only for new identities (never downgrade existing KYC state)
+                if not is_multi_device_link:
+                    self.user_identity_repository.set_verification_state(user_identity_id, new_state)
+                    self.user_identity_repository.set_sequence_no(user_identity_id, new_seq)
 
                 self.logger.info(
                     f"First video selfie submission for device - state updated to {new_state}. "
@@ -404,7 +448,7 @@ class VideoSelfieService:
 
             self.logger.info(
                 f"Video selfie verification successful for user {user_identity_id[:16]}... "
-                f"(OTP: {otp_code}, time: {processing_time:.2f}s)"
+                f"(time: {processing_time:.2f}s)"
             )
 
             # Build success response
@@ -590,17 +634,6 @@ class VideoSelfieService:
 
         for i, target_time, frame in extracted_frames:
             gesture_result = detector.detect_gesture(frame)
-
-            # Save frame for debugging
-            debug_dir = "/tmp/video_frames_gesture"
-            os.makedirs(debug_dir, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            debug_path = os.path.join(
-                debug_dir,
-                f"gesture_frame{i+1}_t{target_time}s_{timestamp}.jpg"
-            )
-            cv2.imwrite(debug_path, frame)
-            self.logger.info(f"Saved frame {i+1} to {debug_path}")
 
             frame_results.append(FrameGestureResult(
                 finger_count=gesture_result.finger_count,
@@ -823,8 +856,9 @@ class VideoSelfieService:
                     )
 
                     if selfie_data.face_detected:
-                        # Validate anti-spoofing score
-                        anti_spoofing_threshold = 0.5
+                        # Validate anti-spoofing score using configured threshold
+                        from app.config.verification_config import verification_settings
+                        anti_spoofing_threshold = verification_settings.anti_spoofing_threshold
                         anti_spoofing_score = selfie_data.anti_spoofing_score
 
                         if anti_spoofing_score < anti_spoofing_threshold:

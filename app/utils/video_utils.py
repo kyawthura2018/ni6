@@ -51,6 +51,30 @@ class VideoValidationError(Exception):
         super().__init__(message)
 
 
+def validate_video_magic_bytes(video_bytes: bytes) -> Tuple[bool, str]:
+    """
+    Verify video container magic bytes (MP4/MOV ``ftyp``, WebM/MKV EBML, or AVI RIFF).
+
+    Prevents feeding arbitrary polyglots/playlists (e.g. HLS/SSRF manifests) to FFmpeg.
+    """
+    if not video_bytes or len(video_bytes) < 12:
+        return False, "Video payload too small"
+
+    # MP4 / MOV ISO Base Media File Format: [4-byte size][b'ftyp']
+    if video_bytes[4:8] == b'ftyp':
+        return True, "mp4"
+
+    # WebM / Matroska (MKV): EBML header 0x1A 0x45 0xDF 0xA3
+    if video_bytes[:4] == b'\x1a\x45\xdf\xa3':
+        return True, "webm"
+
+    # AVI: RIFF....AVI 
+    if video_bytes[:4] == b'RIFF' and video_bytes[8:12] == b'AVI ':
+        return True, "avi"
+
+    return False, "Unrecognized video container header"
+
+
 def _extract_frame_with_ffmpeg(video_path: str, target_time: float) -> Optional[np.ndarray]:
     """
     Extract frame at exact timestamp using FFmpeg.
@@ -70,7 +94,7 @@ def _extract_frame_with_ffmpeg(video_path: str, target_time: float) -> Optional[
     try:
         out, err = (
             ffmpeg
-            .input(video_path)
+            .input(video_path, protocol_whitelist='file,pipe')
             .output('-', ss=target_time, vframes=1, format='image2pipe', pix_fmt='bgr24')
             .run(capture_stdout=True, capture_stderr=True, quiet=True)
         )
@@ -238,11 +262,13 @@ def extract_frames(
     """
     logger = get_logger()
 
-    # Create temporary file for OpenCV in /tmp
-    os.makedirs('/tmp', exist_ok=True)
-    tmp_path = os.path.join('/tmp', f'temp_video_{os.getpid()}_{datetime.now().timestamp()}.mp4')
-    with open(tmp_path, 'wb') as tmp:
+    is_valid_video, fmt_or_err = validate_video_magic_bytes(video_bytes)
+    if not is_valid_video:
+        raise VideoValidationError(f"Invalid video container: {fmt_or_err}")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp:
         tmp.write(video_bytes)
+        tmp_path = tmp.name
 
     try:
         # Get metadata first
@@ -302,14 +328,6 @@ def extract_frames(
             # Log frame hash for debugging (helps identify duplicate frames)
             frame_hash = hashlib.md5(frame.tobytes()).hexdigest()[:8]
             logger.debug(f"Extracted frame for digit {digit_idx + 1} at {target_time}s (hash: {frame_hash})")
-
-            # Save frame for diagnostic purposes (to debug hand detection issues)
-            debug_dir = "/tmp/video_frames_debug"
-            os.makedirs(debug_dir, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            debug_path = os.path.join(debug_dir, f"frame_digit{digit_idx + 1}_t{target_time}s_{timestamp}.jpg")
-            cv2.imwrite(debug_path, frame)
-            logger.debug(f"Saved debug frame to {debug_path}")
 
         min_required = video_config.otp_min_length
         if len(frames) < min_required:

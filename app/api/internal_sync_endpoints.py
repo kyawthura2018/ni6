@@ -6,20 +6,22 @@ Authentication: ECDSA signature-based verification
 """
 
 from fastapi import APIRouter, HTTPException, Depends, Request
+from hashlib import sha256
+import hmac
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 import json
 import time
 
-from app.repositories.otp_repository import OTPRepository
+from app.repositories.otp_repository import OTPRepository, ALLOWED_OTP_COLUMNS
 from app.repositories.job_repository import JobRepository
 from app.config.instance_config import instance_config
 from app.core.logger import get_logger
-from app.core.key.ecdsa_recovery import ECDSARecovery
+from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 
 logger = get_logger()
 
-router = APIRouter(prefix="/api/internal", tags=["internal-sync"])
+router = APIRouter(prefix="/api/internal", tags=["internal-sync"], include_in_schema=False)
 
 
 def _deserialize_datetime_fields(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -36,15 +38,25 @@ def _deserialize_datetime_fields(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def verify_internal_request(request: Request) -> str:
-    """Verify internal request signature. Returns sender's public key if valid."""
+    """Verify internal request signature (fail-closed, peer-allowlisted, body-bound & replay-protected)."""
     public_key = request.headers.get("X-Internal-Public-Key")
     timestamp_str = request.headers.get("X-Internal-Timestamp")
+    nonce = request.headers.get("X-Internal-Nonce")
+    body_sha256_hdr = request.headers.get("X-Internal-Body-SHA256")
     sig_r = request.headers.get("X-Internal-Signature-R")
     sig_s = request.headers.get("X-Internal-Signature-S")
 
-    if not all([public_key, timestamp_str, sig_r, sig_s]):
+    if not all([public_key, timestamp_str, nonce, body_sha256_hdr, sig_r, sig_s]):
         logger.warning("Internal API request missing signature headers")
         raise HTTPException(status_code=401, detail="Missing signature headers")
+
+    if not instance_config.peer_public_keys:
+        logger.warning("Internal API rejected: PEER_PUBLIC_KEYS is not configured")
+        raise HTTPException(status_code=403, detail="Internal peer sync disabled: no peer keys configured")
+
+    if not instance_config.is_known_peer(public_key):
+        logger.warning(f"Internal API request from unknown peer rejected: {public_key[:16]}...")
+        raise HTTPException(status_code=403, detail="Unknown peer public key")
 
     # Validate timestamp
     try:
@@ -57,23 +69,28 @@ async def verify_internal_request(request: Request) -> str:
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid timestamp format")
 
-    # Verify signature
-    message = f"internal:{timestamp}"
+    # Verify body SHA-256 matches actual raw request body
+    raw_body = await request.body()
+    actual_body_hash = sha256(raw_body).hexdigest()
+    if not hmac.compare_digest(actual_body_hash, body_sha256_hdr.lower()):
+        logger.warning("Internal API request body SHA-256 mismatch")
+        raise HTTPException(status_code=401, detail="Body integrity check failed")
+
+    # Verify ECDSA signature bound to method, path, timestamp, nonce, and body hash
+    message = f"internal:{request.method.upper()}:{request.url.path}:{timestamp}:{nonce}:{actual_body_hash}"
     is_valid = ECDSARecovery.verify_signature(
-        message=message, r=sig_r, s=sig_s, public_key=public_key
+        message=message, r=sig_r, s=sig_s, public_key=public_key, require_low_s=True
     )
 
     if not is_valid:
         logger.warning(f"Internal API request with invalid signature from {public_key[:16]}...")
-        if not instance_config.peer_public_keys:
-            logger.warning("No peer_public_keys configured - allowing request for local development")
-            return public_key
         raise HTTPException(status_code=401, detail="Invalid signature")
 
-    if not instance_config.is_known_peer(public_key):
-        logger.warning(f"Internal API request from unknown peer: {public_key[:16]}...")
-        if not instance_config.peer_public_keys:
-            return public_key
+    if not signature_replay_guard.check_and_record(
+        public_key=public_key, message=message, r=sig_r, s=sig_s, ttl_seconds=120
+    ):
+        logger.warning(f"Internal API replayed request rejected from {public_key[:16]}...")
+        raise HTTPException(status_code=401, detail="Replayed internal request")
 
     return public_key
 
@@ -158,6 +175,9 @@ async def receive_otp_sync(
 
     if event_type == "create":
         otp_data = event.get("otp_data", {})
+        if not isinstance(otp_data, dict):
+            raise HTTPException(status_code=400, detail="Invalid otp_data")
+        otp_data = {k: v for k, v in otp_data.items() if k in ALLOWED_OTP_COLUMNS}
         public_key = otp_data.get('public_key')
 
         if not public_key:

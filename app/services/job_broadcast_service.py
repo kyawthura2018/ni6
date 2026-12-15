@@ -15,6 +15,7 @@ recovery pull (shadow_job_recovery_service) and the shadow TTL safety net.
 """
 
 import asyncio
+import json
 import threading
 from typing import Any, Dict, Optional
 
@@ -163,15 +164,20 @@ class JobBroadcastService:
     ) -> None:
         """Send an event to a single peer."""
         json_event = serialize_datetime_dict(event)
+        body_bytes = json.dumps(json_event, separators=(",", ":")).encode("utf-8")
 
         headers = InternalSignature.create_signature_headers(
             self.server_private_key,
-            self.server_public_key
+            self.server_public_key,
+            method="POST",
+            path=path,
+            body_bytes=body_bytes,
         )
+        headers["Content-Type"] = "application/json"
 
         response = await client.post(
             f"{peer_url}{path}",
-            json=json_event,
+            content=body_bytes,
             timeout=float(instance_config.job_replication_timeout),
             headers=headers
         )

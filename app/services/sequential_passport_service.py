@@ -1165,8 +1165,8 @@ class SequentialPassportService:
                 "removed_regions_count": 0,  # v3.0 - no longer doing user text masking
                 "osint_risk_score": osint_result.get('overall_risk_score', 0) if osint_result else 0,
                 "osint_risk_category": osint_result.get('risk_category', 'UNKNOWN') if osint_result else 'UNKNOWN',
-                "osint_result": osint_result.get('result', 'PASS') if osint_result else 'PASS',
-                "worldcheck_match": worldcheck_result.get('is_match', False) if worldcheck_result else False,
+                "osint_result": osint_result.get('result', 'FAIL') if osint_result else 'PASS',
+                "worldcheck_match": worldcheck_result.get('is_match') if worldcheck_result else False,
                 "worldcheck_available": self._is_worldcheck_available()
             }
 
@@ -1512,11 +1512,21 @@ class SequentialPassportService:
         # Store OSINT result
         self.user_identity_repo.update_osint_result(user_identity_id, osint_result)
 
-        # Check if OSINT failed
-        if osint_result.get('overall_risk_score', 0) >= osint_settings.risk_threshold:
+        # Fail closed on OSINT error, explicit FAIL result, or threshold exceeded
+        osint_status = (osint_result or {}).get('result')
+        if (
+            not osint_result
+            or osint_result.get('error')
+            or osint_status not in (None, 'PASS')
+            or osint_result.get('overall_risk_score', 0) >= osint_settings.risk_threshold
+        ):
+            reason = (
+                osint_result.get('error') if isinstance(osint_result, dict) and osint_result.get('error')
+                else f"OSINT screening failed (result={osint_status}, score={osint_result.get('overall_risk_score', 0):.1f})"
+            )
             return {
                 "passed": False,
-                "reason": f"OSINT risk score exceeds threshold: {osint_result['overall_risk_score']:.1f} ({osint_result.get('risk_category', 'UNKNOWN')})",
+                "reason": reason,
                 "osint_result": osint_result
             }
 
@@ -1535,10 +1545,20 @@ class SequentialPassportService:
 
             self.user_identity_repo.update_worldcheck_result(user_identity_id, worldcheck_result)
 
-            if worldcheck_result.get('is_match'):
+            # Fail closed: require explicit is_match is False and no error
+            if (
+                not worldcheck_result
+                or worldcheck_result.get('error')
+                or worldcheck_result.get('is_match') is not False
+            ):
+                wc_reason = (
+                    worldcheck_result.get('error')
+                    if isinstance(worldcheck_result, dict) and worldcheck_result.get('error')
+                    else "World-Check watchlist match found"
+                )
                 return {
                     "passed": False,
-                    "reason": "World-Check watchlist match found",
+                    "reason": wc_reason,
                     "osint_result": osint_result,
                     "worldcheck_result": worldcheck_result
                 }

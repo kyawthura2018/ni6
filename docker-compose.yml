@@ -15,18 +15,20 @@ services:
     container_name: ni6-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set}
       MYSQL_DATABASE: ${DB_NAME:-osint_db1}
       MYSQL_USER: ${DB_USER:-osint_user}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-osint_password}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
     ports:
-      - "${DB_PORT:-3306}:3306"
+      - "${BIND_ADDR:-127.0.0.1}:${DB_PORT:-3306}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       # Mount schema directory for initialization
       - ./schema:/docker-entrypoint-initdb.d:ro
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-rootpassword}"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -u root"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -41,15 +43,18 @@ services:
       mysql:
         condition: service_healthy
     ports:
-      - "${API_PORT:-12410}:12410"
+      - "${BIND_ADDR:-127.0.0.1}:${API_PORT:-12410}:12410"
+    security_opt:
+      - no-new-privileges:true
     environment:
       - DB_HOST=mysql
       - DB_PORT=3306
       - DB_NAME=${DB_NAME:-osint_db1}
       - DB_USER=${DB_USER:-osint_user}
-      - DB_PASSWORD=${DB_PASSWORD:-osint_password}
+      - DB_PASSWORD=${DB_PASSWORD:?DB_PASSWORD must be set}
       - OSINT_ENABLE_SANCTIONS_CHECK=true
       - OSINT_ENABLE_PEP_CHECK=true
+      - ALLOW_RUNTIME_WEIGHT_DOWNLOAD=false
     deploy:
       resources:
         limits:

@@ -33,6 +33,13 @@ def handle_job_created_event(event: Dict[str, Any]) -> Dict[str, Any]:
     if not job_id or not processing_server:
         return {"status": "skipped", "reason": "missing job id or processing_server"}
 
+    from app.config.instance_config import instance_config
+    if instance_config.peer_instances:
+        allowed_peers = {u.rstrip("/") for u in instance_config.peer_instances if u}
+        if processing_server.rstrip("/") not in allowed_peers:
+            logger.warning(f"Rejecting replicated job {job_id}: untrusted processing_server")
+            return {"status": "skipped", "reason": "untrusted-processing-server"}
+
     request_data = job.get("request_data") or {}
     if not isinstance(request_data, dict):
         return {"status": "skipped", "reason": "invalid request_data"}

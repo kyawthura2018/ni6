@@ -246,14 +246,8 @@ class DocumentPreprocessingService:
             return results
 
         except Exception as e:
-            self.logger.warning(f"PhotoHolmes check failed: {e}")
-            # Return empty PhotoHolmesResults object on failure
-            from app.dto import PhotoHolmesResults
-            empty_results = PhotoHolmesResults()
-            empty_results.total_methods_run = 0
-            empty_results.methods_with_detections = 0
-            empty_results.overall_forgery_probability = 0.0
-            return empty_results
+            self.logger.error(f"PhotoHolmes check failed: {e}")
+            raise RuntimeError(f"PhotoHolmes forgery detection failed: {e}") from e
 
     def _check_face_completeness(self, image: np.ndarray) -> Dict[str, Any]:
         """Step 4: For selfies - verify full face (not partial/cut off)."""
@@ -394,18 +388,26 @@ class DocumentPreprocessingService:
         if is_pdf:
             self.logger.info("PDF detected, converting to image first...")
             try:
-                # Open PDF document
+                # Open PDF document with page count & pixel-dimension DoS bounds
                 pdf_document = fitz.open(stream=image_bytes, filetype="pdf")
 
                 if pdf_document.page_count == 0:
+                    pdf_document.close()
                     raise ValueError("PDF is empty")
+
+                max_pdf_pages = 20
+                if pdf_document.page_count > max_pdf_pages:
+                    page_count = pdf_document.page_count
+                    pdf_document.close()
+                    raise ValueError(f"PDF page count {page_count} exceeds limit ({max_pdf_pages})")
 
                 # Use first page for passport processing
                 page = pdf_document[0]
 
-                # Calculate zoom factor for desired resolution
-                # Higher zoom = better quality but slower processing
-                zoom = 4.0
+                # Clamp zoom so rasterized dimensions stay within 4096 px per side
+                rect = page.rect
+                max_page_dim = max(float(rect.width), float(rect.height), 1.0)
+                zoom = min(4.0, 4096.0 / max_page_dim)
 
                 # Render page to pixmap
                 mat = fitz.Matrix(zoom, zoom)

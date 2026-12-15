@@ -1,4 +1,5 @@
-from fastapi import APIRouter, status, HTTPException, Depends, Body
+from fastapi import APIRouter, status, HTTPException, Depends, Body, Request
+from app import limiter
 from app.dto.secret_share_request import SecretShareResponse
 from app.dto.voluntary_selfie import (
     VoluntarySelfieRequest,
@@ -64,8 +65,10 @@ def set_job_manager(manager: JobManager):
     3. Poll POST /share/status with signature for results OR provide callback_url
     """
 )
+@limiter.limit("10/10minutes")
 async def request_secret_share(
-    request: SignedSecretShareRequest,
+    request: Request,
+    payload: SignedSecretShareRequest = Body(...),
     job_mgr: JobManager = Depends(get_job_manager)
 ) -> JobSubmissionResponse:
     """
@@ -75,7 +78,7 @@ async def request_secret_share(
     """
     try:
         from app.repositories.user_key_repository import UserKeyRepository
-        from app.core.key.ecdsa_recovery import ECDSARecovery
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 
         # Step 1: Get user_key and identity_id using recovery lookup strategy
         user_key_repo = UserKeyRepository()
@@ -88,9 +91,9 @@ async def request_secret_share(
         # 1. If mobile_number provided -> lookup by mobile_number (with country code)
         # 2. If mobile_number NOT provided -> use facial matching (NOT public_key lookup!)
         # IMPORTANT: For recovery, temporary public_keys won't exist in user_keys table
-        if hasattr(request, 'mobile_number') and request.mobile_number:
+        if hasattr(payload, 'mobile_number') and payload.mobile_number:
             # Concatenate country_code with mobile_number to match database format
-            full_mobile_number = f"{request.country_code}{request.mobile_number}" if request.country_code else request.mobile_number
+            full_mobile_number = f"{payload.country_code}{payload.mobile_number}" if payload.country_code else payload.mobile_number
             user_key = user_key_repo.get_key_by_mobile_number(
                 mobile_number=full_mobile_number,
                 country_code=None  # Not needed - we're passing the full number
@@ -108,44 +111,66 @@ async def request_secret_share(
             # Do NOT attempt public_key lookup for recovery (temporary keys don't exist)
             logger.info(f"No mobile_number provided - will use facial matching for identification")
 
-        # Step 2: Verify signature with temp_public_key (user's recovery key)
-        message = f"request:{request.timestamp}"
+        # Step 2: Verify signature with temp_public_key and enforce replay protection
+        message = f"request:{payload.timestamp}"
         is_valid = ECDSARecovery.verify_signature(
             message=message,
-            r=request.signature.r,
-            s=request.signature.s,
-            public_key=request.temp_public_key  # This is temp_public_key
+            r=payload.signature.r,
+            s=payload.signature.s,
+            public_key=payload.temp_public_key
         )
 
         if not is_valid:
             logger.warning(
-                f"Signature verification failed for temp_public_key: {request.temp_public_key[:16]}..."
+                f"Signature verification failed for temp_public_key: {payload.temp_public_key[:16]}..."
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid signature"
             )
 
-        logger.info(f"Signature verified for temp_public_key {request.temp_public_key[:16]}...")
+        if not signature_replay_guard.check_and_record(
+            payload.temp_public_key, message, payload.signature.r, payload.signature.s
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Signature expired or replayed"
+            )
+
+        logger.info(f"Signature verified for temp_public_key {payload.temp_public_key[:16]}...")
+
+        if payload.callback_url:
+            from app.utils.ssrf_guard import validate_outbound_url, _get_env_allowed_hosts, SSRFBlockedError
+            try:
+                validate_outbound_url(
+                    payload.callback_url,
+                    allow_http=True,
+                    allowed_hosts=_get_env_allowed_hosts("CALLBACK_ALLOWED_HOSTS"),
+                )
+            except SSRFBlockedError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid callback URL"
+                )
 
         # Step 3: Create job with identity_id, mobile_number, and country_code
-        # The temp_public_key (request.temp_public_key) will be used for re-encryption
+        # The temp_public_key (payload.temp_public_key) will be used for re-encryption
         job_request = JobRequest(
-            client_public_key=request.temp_public_key,  # temp_public_key for re-encryption
+            client_public_key=payload.temp_public_key,  # temp_public_key for re-encryption
             iv="",
             files=[FileObject(
-                filename=request.filename or "recovery_selfie.jpg",
-                file_data=request.selfie_data,
+                filename=payload.filename or "recovery_selfie.jpg",
+                file_data=payload.selfie_data,
                 file_type="selfie",  # For classification (selfie vs document)
                 document_type="secret_share_recovery"  # For routing to correct processor
             )],
             identity_id=identity_id,  # None when recovery_mode=True (will be found via facial matching)
             mobile_number=mobile_number,  # None when no mobile_number provided
             country_code=country_code,
-            otp_code=request.otp_code,
-            callback_url=request.callback_url,
-            target_server_public_key=request.target_server_public_key,
-            api_url=request.api_url  # Optional: filter shares by API URL
+            otp_code=payload.otp_code,
+            callback_url=payload.callback_url,
+            target_server_public_key=payload.target_server_public_key,
+            api_url=payload.api_url  # Optional: filter shares by API URL
         )
 
         response = await job_mgr.create_job(job_request)
@@ -157,16 +182,16 @@ async def request_secret_share(
             logger.error(f"Failed to queue recovery job: {response.message}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=response.message
+                detail="Failed to queue secret share recovery"
             )
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Unexpected error in request_secret_share: {str(e)}")
+        logger.error(f"Unexpected error in request_secret_share: {type(e).__name__}: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to queue secret share recovery: {str(e)}"
+            detail="Failed to queue secret share recovery"
         )
 
 
@@ -206,8 +231,10 @@ async def request_secret_share(
     - If failed: returns error message
     """
 )
+@limiter.limit("60/10minutes")
 async def get_recovery_status_signed(
-    request: SignedJobStatusRequest,
+    request: Request,
+    payload: SignedJobStatusRequest = Body(...),
     job_mgr: JobManager = Depends(get_job_manager)
 ) -> SecretShareResponse:
     """
@@ -216,71 +243,86 @@ async def get_recovery_status_signed(
     Checks for active jobs and returns results when complete.
     """
     try:
-        from app.core.key.ecdsa_recovery import ECDSARecovery
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 
         # Verify signature (signature verification is sufficient to prove key ownership)
         # NOTE: We do NOT check user_keys table here because share recovery uses temp public keys
         # that are only stored in document_submissions, not in user_keys
-        message = f"request:{request.timestamp}"
+        message = f"request:{payload.timestamp}"
         is_valid = ECDSARecovery.verify_signature(
             message=message,
-            r=request.signature.r,
-            s=request.signature.s,
-            public_key=request.public_key
+            r=payload.signature.r,
+            s=payload.signature.s,
+            public_key=payload.public_key
         )
 
         if not is_valid:
             logger.warning(
-                f"Signature verification failed for public key: {request.public_key[:16]}..."
+                f"Signature verification failed for public key: {payload.public_key[:16]}..."
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid signature"
             )
 
-        logger.info(f"Signature verified for {request.public_key[:16]}...")
+        if not signature_replay_guard.check_and_record(
+            payload.public_key, message, payload.signature.r, payload.signature.s
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Signature expired or replayed"
+            )
+
+        logger.info(f"Signature verified for {payload.public_key[:16]}...")
 
         # Get job status by job_id
-        job_status = job_mgr.get_job_status(request.job_id)
+        job_status = job_mgr.get_job_status(payload.job_id)
 
         # If not found in document_analysis_jobs, check document_submissions (completed jobs)
         if not job_status:
             from app.repositories.document_submission_repository import DocumentSubmissionRepository
             submission_repo = DocumentSubmissionRepository()
 
-            # Query by client_public_key (temp_public_key) which was stored during submission
-            submission = submission_repo.get_submission_by_public_key(request.public_key)
-
-            if submission and submission.get('response_data', {}).get('extracted_data_encrypted'):
-                # Found completed job with ECIES-encrypted results
-                logger.info(f"Found completed recovery for temp_public_key {request.public_key[:16]}... in document_submissions")
-
-                # Return ECIES envelope for client-side decryption (parsed dict from response_data)
-                return SecretShareResponse(
-                    success=True,
-                    message="Recovery completed",
-                    extracted_data_encrypted=submission['response_data']['extracted_data_encrypted']
-                )
-            else:
-                # Job not found anywhere
+            # Look up by job_id first and enforce strict ownership binding to payload.public_key
+            submission = submission_repo.get_submission_by_job_id(payload.job_id)
+            if submission and submission.get('client_public_key') != payload.public_key:
                 raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="No recovery job found for this public key"
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Job does not belong to this public key"
                 )
+
+            if submission:
+                response_data = submission_repo._construct_response_data(
+                    submission, payload.public_key
+                )
+                if response_data.get('extracted_data_encrypted'):
+                    logger.info(
+                        f"Found completed recovery job {payload.job_id} for {payload.public_key[:16]}..."
+                    )
+                    return SecretShareResponse(
+                        success=True,
+                        message="Recovery completed",
+                        extracted_data_encrypted=response_data['extracted_data_encrypted']
+                    )
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No recovery job found for this job_id and public key"
+            )
 
         # Verify the job belongs to this user (by checking client_public_key in request_data)
         job_request_data = job_status.job_info.request_data
         job_public_key = job_request_data.get('client_public_key')
 
-        if job_public_key != request.public_key:
-            logger.warning(f"Access denied: {request.public_key[:16]}... tried to access job for {job_public_key[:16]}...")
+        if job_public_key != payload.public_key:
+            logger.warning(f"Access denied: {payload.public_key[:16]}... tried to access job")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied: Job does not belong to this public key"
             )
 
         job_info = job_status.job_info
-        logger.info(f"Found job {request.job_id}, status: {job_info.status.value}")
+        logger.info(f"Found job {payload.job_id}, status: {job_info.status.value}")
 
         # If job is still pending or processing, return status
         if job_info.status in (JobStatus.PENDING, JobStatus.PROCESSING):
@@ -299,7 +341,7 @@ async def get_recovery_status_signed(
                 shares_data = [
                     RecoveredShare(**share) for share in results['shares']
                 ]
-                logger.info(f"Returning completed job results for {request.job_id}: {results.get('total_shares')} shares")
+                logger.info(f"Returning completed job results for {payload.job_id}: {results.get('total_shares')} shares")
                 return SecretShareResponse(
                     success=results.get('success', True),
                     identity_id=results.get('identity_id'),
@@ -311,7 +353,7 @@ async def get_recovery_status_signed(
                 )
             # Legacy format for backward compatibility
             elif results.get('encrypted_secret_share'):
-                logger.info(f"Returning completed job results for {request.job_id}")
+                logger.info(f"Returning completed job results for {payload.job_id}")
                 return SecretShareResponse(
                     success=results.get('success', True),
                     encrypted_secret_share=results.get('encrypted_secret_share'),
@@ -337,10 +379,10 @@ async def get_recovery_status_signed(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Unexpected error in get_recovery_status_signed: {str(e)}")
+        logger.error(f"Unexpected error in get_recovery_status_signed: {type(e).__name__}: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to get recovery status: {str(e)}"
+            detail="Failed to get recovery status"
         )
 
 
@@ -366,8 +408,10 @@ async def get_recovery_status_signed(
     - Entire request payload must be encrypted with server's public key
     """
 )
+@limiter.limit("10/hour")
 async def submit_voluntary_selfie(
-    request: VoluntarySelfieRequest
+    request: Request,
+    payload: VoluntarySelfieRequest = Body(...)
 ) -> DataResponse[VoluntarySelfieResponse]:
     """
     Submit voluntary selfie to improve face matching accuracy.
@@ -376,16 +420,38 @@ async def submit_voluntary_selfie(
     for improved verification accuracy.
     """
     try:
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
+
+        message = f"request:{payload.timestamp}"
+        if not ECDSARecovery.verify_signature(
+            message=message,
+            r=payload.signature.r,
+            s=payload.signature.s,
+            public_key=payload.public_key,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid signature",
+            )
+
+        if not signature_replay_guard.check_and_record(
+            payload.public_key, message, payload.signature.r, payload.signature.s
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Signature expired or replayed",
+            )
+
         # Decode base64 selfie image
         from app.utils import DecodeBase64
         decode_base64 = DecodeBase64()
 
         try:
-            selfie_image_bytes = decode_base64.decode_base64(request.selfie_data)
-        except Exception as e:
+            selfie_image_bytes = decode_base64.decode_base64(payload.selfie_data)
+        except Exception:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid selfie data: {str(e)}"
+                detail="Invalid selfie data"
             )
 
         # Initialize service
@@ -393,7 +459,7 @@ async def submit_voluntary_selfie(
 
         # Submit selfie
         result = await voluntary_selfie_service.submit_voluntary_selfie(
-            public_key=request.public_key,
+            public_key=payload.public_key,
             selfie_image_bytes=selfie_image_bytes
         )
 
@@ -408,6 +474,8 @@ async def submit_voluntary_selfie(
 
         return DataResponse[VoluntarySelfieResponse](data=response)
 
+    except HTTPException:
+        raise
     except ValueError as e:
         # Business logic errors
         raise HTTPException(
@@ -416,8 +484,8 @@ async def submit_voluntary_selfie(
         )
     except Exception as e:
         # Unexpected errors
-        logger.error(f"Unexpected error in submit_voluntary_selfie: {str(e)}")
+        logger.error(f"Unexpected error in submit_voluntary_selfie: {type(e).__name__}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to submit voluntary selfie: {str(e)}"
+            detail="Failed to submit voluntary selfie"
         )

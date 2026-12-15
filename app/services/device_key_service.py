@@ -1,5 +1,5 @@
 from typing import Dict
-from app.core.key.ecdsa_recovery import ECDSARecovery
+from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 from app.core.key_injection import key_injection_manager
 from app.repositories.user_key_repository import UserKeyRepository
 from app.services.verification_state_service import VerificationStateService
@@ -49,41 +49,44 @@ class DeviceKeyService:
             ValueError: If signature invalid, user not found, or not verified
         """
 
-        # Step 1: Recover public key from signature
-        self.logger.info(f"Attempting public key recovery from signature")
-        recovered_public_key = self.ecdsa_recovery.recover_public_key_from_signature(
+        # Step 1: Recover candidate public keys from signature and find matching registered device
+        self.logger.info("Attempting public key recovery from signature")
+        candidates = self.ecdsa_recovery.recover_all_public_keys_from_signature(
             message=new_public_key,
             r=signature_r,
             s=signature_s
         )
 
-        if not recovered_public_key:
-            self.logger.error(f"Public key recovery failed - invalid signature")
+        if not candidates:
+            self.logger.error("Public key recovery failed - invalid signature")
             raise ValueError("Invalid signature - could not recover public key")
 
-        self.logger.info(f"Recovered public key: {recovered_public_key[:16]}...")
+        recovered_public_key = None
+        existing_key_record = None
+        for candidate in candidates:
+            record = self.user_key_repository.get_key_by_public_key(candidate)
+            if record:
+                recovered_public_key = candidate
+                existing_key_record = record
+                break
 
-        # Step 2: Find user with matching existing public key
-        existing_key_record = self.user_key_repository.get_key_by_public_key(
-            recovered_public_key
-        )
-
-        if not existing_key_record:
-            self.logger.error(f"No user found with recovered public key")
+        if not existing_key_record or not recovered_public_key:
+            self.logger.error("No user found matching recovered public key")
             raise ValueError("Authentication failed - public key not found in system")
+
+        if not signature_replay_guard.check_and_record(
+            recovered_public_key, new_public_key, signature_r, signature_s
+        ):
+            raise ValueError("Signature already used or replayed")
 
         mobile_number = existing_key_record.get('mobile_number')
         country_code = existing_key_record.get('country_code')
-        self.logger.debug(f"User identified: {mobile_number}")
 
-        # Step 3: Verify user has completed all verification steps
-        # State is derived from user_identity_index data
+        # Step 3: Verify user has completed all verification steps (state >= 3)
         state = self.verification_state_service.get_verification_state(recovered_public_key)
 
-        if state != 'completed':
-            self.logger.error(
-                f"User not fully verified - current state: {state}"
-            )
+        if state < 3:
+            self.logger.error(f"User not fully verified - current state: {state}")
             raise ValueError(
                 f"Verification incomplete - current state: {state}. "
                 "Complete all three steps (selfie, passport, bank statement) first."

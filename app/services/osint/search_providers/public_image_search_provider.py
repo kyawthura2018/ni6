@@ -397,12 +397,11 @@ class PublicImageSearchProvider:
             Image bytes or None if download failed
         """
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                return response.content
+            from app.utils.ssrf_guard import async_safe_http_get_bytes
+            image_bytes, _ = await async_safe_http_get_bytes(url, max_bytes=10 * 1024 * 1024, timeout=10.0)
+            return image_bytes
         except Exception as e:
-            self.logger.warning(f"Failed to download image from {url}: {str(e)}")
+            self.logger.warning(f"Failed to download image from {url}: {type(e).__name__}: {str(e)}")
             return None
 
     async def _detect_and_match_face(

@@ -8,11 +8,20 @@ from app.core.logger import get_logger
 class JobRepository:
     """Repository for job database operations"""
 
-    # Fields to exclude from database storage due to size limits
+    # Fields to exclude from database storage due to size or secret sensitivity
     LARGE_FIELDS = {
         'encrypted_payload',      # Base64 encrypted video/image files (can be 50MB+)
         'encrypted_archive',      # Legacy encrypted zip archive (can be large)
         'encrypted_key',          # AES key (not needed in DB, kept for worker)
+        'key_iv',
+        'payload_iv',
+        'iv',
+        'secret_share',
+        'client_secret_share',
+        'encrypted_secret_share',
+        'otp_code',
+        'otp_number',
+        'random_number',
     }
 
     def __init__(self):
@@ -85,46 +94,29 @@ class JobRepository:
                     request_json = json.dumps(str(request_data_for_db), ensure_ascii=False)
 
                 # Prepare values with explicit type casting and validation
-                try:
-                    # Ensure all string parameters are actually strings and not None
-                    job_id_str = str(job_id) if job_id is not None else ""
-                    status_str = str(JobStatus.PENDING.value) if JobStatus.PENDING.value is not None else "pending"
-                    request_json_str = str(request_json) if request_json is not None else "{}"
-                    callback_url_str = str(callback_url) if callback_url is not None else ""
-                    max_retries_int = int(max_retries) if max_retries is not None else 3
+                job_id_str = str(job_id) if job_id is not None else ""
+                status_str = str(JobStatus.PENDING.value) if JobStatus.PENDING.value is not None else "pending"
+                request_json_str = str(request_json) if request_json is not None else "{}"
+                callback_url_val = str(callback_url) if callback_url else None
+                max_retries_int = int(max_retries) if max_retries is not None else 3
+                client_public_key = request_data.get('client_public_key') or None
+                user_identity_id_val = str(user_identity_id) if user_identity_id else None
 
-                    # Extract client_public_key from request_data for indexed lookup
-                    client_public_key = request_data.get('client_public_key', '')
-
-                    self.logger.debug(f"Job {job_id} prepared parameters: {[(type(p).__name__ + ': ' + str(p)[:50]) for p in [job_id_str, status_str, request_json_str, callback_url_str, max_retries_int]]}")
-
-                    # Build SQL with escaped values to avoid parameterized query issues
-                    # Using MySQL's STRING_ESCAPE function for safe string escaping
-                    escaped_callback_url = "NULL" if callback_url_str == "" else f"'{self._mysql_escape(cursor, callback_url_str)}'"
-                    escaped_request_json = f"'{self._mysql_escape(cursor, request_json_str)}'"
-                    escaped_client_public_key = "NULL" if not client_public_key else f"'{self._mysql_escape(cursor, client_public_key)}'"
-                    escaped_user_identity_id = "NULL" if not user_identity_id else f"'{self._mysql_escape(cursor, str(user_identity_id))}'"
-
-                    sql = f"""
-                        INSERT INTO document_analysis_jobs
-                        (id, client_public_key, user_identity_id, status, request_data, callback_url, max_retries)
-                        VALUES ('{self._mysql_escape(cursor, job_id_str)}',
-                               {escaped_client_public_key},
-                               {escaped_user_identity_id},
-                               '{self._mysql_escape(cursor, status_str)}',
-                               {escaped_request_json},
-                               {escaped_callback_url},
-                               {max_retries_int})
-                    """
-
-                    self.logger.debug(f"Executing SQL for job {job_id}: {sql[:200]}...")
-
-                except Exception as e:
-                    self.logger.error(f"Failed to prepare parameters for job {job_id}: {e}")
-                    raise
-
-                # Execute with escaped SQL
-                cursor.execute(sql)
+                sql = """
+                    INSERT INTO document_analysis_jobs
+                    (id, client_public_key, user_identity_id, status, request_data, callback_url, max_retries)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """
+                params = (
+                    job_id_str,
+                    client_public_key,
+                    user_identity_id_val,
+                    status_str,
+                    request_json_str,
+                    callback_url_val,
+                    max_retries_int,
+                )
+                cursor.execute(sql, params)
                 affected_rows = cursor.rowcount
                 self.logger.info(f"INSERT affected {affected_rows} rows for job {job_id}")
 
@@ -150,23 +142,6 @@ class JobRepository:
                     cursor.close()
                 except Exception as close_err:
                     self.logger.error(f"Error closing cursor: {close_err}")
-
-    def _mysql_escape(self, cursor, value: str) -> str:
-        """Helper method to safely escape MySQL strings"""
-        if value is None:
-            return ""
-        # Use MySQL connector's escape function
-        try:
-            # Convert to bytes if needed, then use connection's escape method
-            if hasattr(cursor, 'connection') and hasattr(cursor.connection, 'converter') and cursor.connection.converter:
-                escaped_value = cursor.connection.converter.escape(value)
-            else:
-                # Fallback: basic escaping
-                escaped_value = str(value).replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
-            return escaped_value
-        except Exception as e:
-            self.logger.warning(f"Error escaping value, using fallback: {e}")
-            return str(value).replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
 
     def get_job_by_id(self, job_id: str) -> Optional[JobDatabaseRecord]:
         """Retrieve job record by ID"""
@@ -607,36 +582,23 @@ class JobRepository:
 
             with get_db_connection_context() as conn:
                 cursor = conn.cursor(buffered=True, dictionary=False)
-
-                escaped_request_json = f"'{self._mysql_escape(cursor, str(request_json))}'"
-                escaped_client_public_key = (
-                    "NULL" if not client_public_key
-                    else f"'{self._mysql_escape(cursor, client_public_key)}'"
-                )
-                escaped_user_identity_id = (
-                    "NULL" if not user_identity_id
-                    else f"'{self._mysql_escape(cursor, str(user_identity_id))}'"
-                )
-                escaped_callback_url = (
-                    "NULL" if not callback_url
-                    else f"'{self._mysql_escape(cursor, callback_url)}'"
-                )
-                escaped_processing_server = f"'{self._mysql_escape(cursor, processing_server)}'"
-
-                sql = f"""
+                sql = """
                     INSERT INTO document_analysis_jobs
                     (id, client_public_key, user_identity_id, status, request_data,
                      callback_url, max_retries, processing_server)
-                    VALUES ('{self._mysql_escape(cursor, str(job_id))}',
-                           {escaped_client_public_key},
-                           {escaped_user_identity_id},
-                           '{JobStatus.PENDING.value}',
-                           {escaped_request_json},
-                           {escaped_callback_url},
-                           3,
-                           {escaped_processing_server})
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """
-                cursor.execute(sql)
+                params = (
+                    str(job_id),
+                    client_public_key or None,
+                    str(user_identity_id) if user_identity_id else None,
+                    JobStatus.PENDING.value,
+                    str(request_json),
+                    callback_url or None,
+                    3,
+                    processing_server,
+                )
+                cursor.execute(sql, params)
                 conn.commit()
                 self.logger.info(
                     f"Stored replicated job {job_id} from processing server {processing_server}"

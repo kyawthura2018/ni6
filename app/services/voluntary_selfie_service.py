@@ -2,6 +2,7 @@ from typing import Dict
 from app.repositories.face_biometrics_repository import FaceBiometricsRepository, DuplicateFaceError
 from app.repositories.user_key_repository import UserKeyRepository
 from app.services.face_extraction_service import FaceExtractionService
+from app.services.verification_state_service import VerificationStateService
 from app.core.logger import get_logger
 from app.helper.face_recognition_factory import get_model_name
 
@@ -35,13 +36,20 @@ class VoluntarySelfieService:
             Dict with success status and quality metrics
         """
 
-        # Step 1: Verify user exists
+        # Step 1: Verify user exists and has completed full KYC verification (state >= 3)
         user_key = self.user_key_repo.get_key_by_public_key(public_key)
         if not user_key:
             raise ValueError("User not found - complete verification first")
 
-        mobile_number = user_key.get('mobile_number')
-        country_code = user_key.get('country_code')
+        user_identity_id = user_key.get('user_identity_id')
+        if not user_identity_id:
+            raise ValueError("No user identity ID linked to this public key")
+
+        current_state = VerificationStateService().get_verification_state(public_key)
+        if current_state < 3:
+            raise ValueError(
+                f"Complete verification (selfie, passport, bank statement) before submitting voluntary selfies (current state: {current_state})"
+            )
 
         # Step 2: Extract face
         face_extraction_service = FaceExtractionService()
@@ -71,20 +79,29 @@ class VoluntarySelfieService:
                 "Please submit a live selfie."
             )
 
-        # Step 4: Store in face_biometrics
-        user_identity_id = extracted_face.get('user_identity_id')
+        # Step 4: Verify extracted face belongs to the SAME user_identity_id before storing
         face_embedding = extracted_face.get('face_embedding')
-
-        if not user_identity_id:
-            raise ValueError("No user identity ID found")
         if not face_embedding:
             raise ValueError("No face embedding extracted")
+
+        model_name = get_model_name()
+        is_same_user, distance = self.face_biometrics_repo.verify_face_matches_user(
+            face_embedding=face_embedding,
+            user_identity_id=user_identity_id,
+            distance_threshold=0.35,
+            model_name=model_name,
+        )
+        if not is_same_user:
+            self.logger.warning(
+                f"Voluntary selfie face mismatch for {public_key[:16]}... (distance={distance})"
+            )
+            raise ValueError("Face does not match the registered identity")
 
         try:
             biometric_id = self.face_biometrics_repo.create_face_biometric(
                 user_identity_id=user_identity_id,
                 face_embedding=face_embedding,
-                model_name=get_model_name()
+                model_name=model_name
             )
         except DuplicateFaceError as e:
             raise ValueError(f"This face is already registered in the system: {str(e)}")
@@ -93,7 +110,7 @@ class VoluntarySelfieService:
             raise ValueError("Failed to store face biometric")
 
         self.logger.info(
-            f"✅ Stored voluntary selfie for user {public_key} "
+            f"Stored voluntary selfie for user {public_key[:16]}... "
             f"(quality: {quality_score:.2f}, liveness: {anti_spoofing_score:.2f})"
         )
 

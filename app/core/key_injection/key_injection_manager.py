@@ -40,38 +40,51 @@ class ExtractionSummary:
 class KeyInjectionManager:
     """Main manager for key injection functionality."""
 
-    # Encryption version for future compatibility
-    ENCRYPTION_VERSION = "nacl_v1"
+    # Encryption versions: nacl_v2 uses HKDF-SHA256 domain separation; nacl_v1 kept for legacy decryption
+    ENCRYPTION_VERSION = "nacl_v2"
+    LEGACY_NACL_VERSION = "nacl_v1"
 
     def __init__(self):
         self.detector = KeyFieldDetector()
         self.spatial_analyzer = SpatialAnalyzer(self.detector)
         self.confidence_calculator = ConfidenceCalculator()
         self._secret_box = None
+        self._legacy_secret_box = None
 
     def _get_secret_box(self):
-        """
-        Get or create the SecretBox for symmetric encryption.
-        Uses SERVER_ENCRYPTION_KEY from environment, derives a 32-byte key using SHA-256.
-        """
+        """Get or create domain-separated HKDF-SHA256 NaCl SecretBox for nacl_v2 encryption."""
         if self._secret_box is None:
-            # Lazy import to avoid startup issues if nacl not installed
             try:
                 from nacl.secret import SecretBox
+                from cryptography.hazmat.primitives import hashes
+                from cryptography.hazmat.primitives.kdf.hkdf import HKDF
             except ImportError:
                 raise ImportError(
-                    "PyNaCl is required for encryption. Install with: pip install pynacl"
+                    "PyNaCl and cryptography are required for encryption"
                 )
 
-            # Get encryption key from SEED (reuse for NaCl key derivation)
             from app.core.key.seed_generator import GenerateSeed
-            seed = GenerateSeed.get_seed()
-
-            # Derive a 32-byte key using SHA-256 (SecretBox requires exactly 32 bytes)
-            key = hashlib.sha256(seed.encode('utf-8')).digest()
+            seed_bytes = GenerateSeed.get_seed_bytes()
+            key = HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=b"ni6-secretbox-salt-v2",
+                info=b"ni6-secret-share-storage-v2",
+            ).derive(seed_bytes)
             self._secret_box = SecretBox(key)
 
         return self._secret_box
+
+    def _get_legacy_secret_box(self):
+        """Get legacy nacl_v1 SecretBox (SHA-256 of SEED) for decrypting existing rows."""
+        if self._legacy_secret_box is None:
+            from nacl.secret import SecretBox
+            from app.core.key.seed_generator import GenerateSeed
+            seed = GenerateSeed.get_seed()
+            key = hashlib.sha256(seed.encode('utf-8')).digest()
+            self._legacy_secret_box = SecretBox(key)
+
+        return self._legacy_secret_box
 
     def encrypt_data(self, data: str) -> str:
         """
@@ -112,32 +125,33 @@ class KeyInjectionManager:
             Decrypted plain text
         """
         try:
-            # Handle versioned format
+            # Handle current versioned authenticated format (nacl_v2)
             if encrypted_data.startswith(f"{self.ENCRYPTION_VERSION}:"):
                 encoded = encrypted_data[len(self.ENCRYPTION_VERSION) + 1:]
                 box = self._get_secret_box()
-
-                # Decode from base64
                 encrypted_bytes = base64.b64decode(encoded.encode('utf-8'))
-
-                # Decrypt (SecretBox extracts nonce from the encrypted message)
                 decrypted = box.decrypt(encrypted_bytes)
-
                 return decrypted.decode('utf-8')
 
-            # Handle legacy base64 format (enc_v1)
-            elif encrypted_data.startswith("enc_v1:"):
-                encoded = encrypted_data[7:]
-                return base64.b64decode(encoded.encode('utf-8')).decode('utf-8')
+            # Handle legacy authenticated format (nacl_v1)
+            elif encrypted_data.startswith(f"{self.LEGACY_NACL_VERSION}:"):
+                encoded = encrypted_data[len(self.LEGACY_NACL_VERSION) + 1:]
+                box = self._get_legacy_secret_box()
+                encrypted_bytes = base64.b64decode(encoded.encode('utf-8'))
+                decrypted = box.decrypt(encrypted_bytes)
+                return decrypted.decode('utf-8')
 
-            # Handle legacy public key format (enc_pk_v1)
-            elif encrypted_data.startswith("enc_pk_v1:"):
-                encoded = encrypted_data[10:]
-                return base64.b64decode(encoded.encode('utf-8')).decode('utf-8')
-
-            else:
-                # Assume unencrypted legacy data
+            # Reject unauthenticated formats unless explicitly enabled for legacy migration
+            if os.getenv("ALLOW_LEGACY_UNAUTHENTICATED_SHARES", "false").lower() == "true":
+                if encrypted_data.startswith("enc_v1:"):
+                    encoded = encrypted_data[7:]
+                    return base64.b64decode(encoded.encode('utf-8')).decode('utf-8')
+                elif encrypted_data.startswith("enc_pk_v1:"):
+                    encoded = encrypted_data[10:]
+                    return base64.b64decode(encoded.encode('utf-8')).decode('utf-8')
                 return encrypted_data
+
+            raise ValueError("Unsupported or unauthenticated share ciphertext format")
 
         except Exception as e:
             raise ValueError(f"Decryption failed: {str(e)}")
@@ -235,16 +249,13 @@ class KeyInjectionManager:
 
             logger.info("Final Detected Keys:")
             for i, key in enumerate(detected_keys):
-                logger.info(f"  Key {i+1}: '{key.key_name}' = '{key.value_candidate}' "
-                           f"(detection_conf: {key.confidence:.3f}, value_conf: {key.value_confidence:.3f})")
-                if key.geometry:
-                    logger.info(f"    Geometry: {key.geometry}")
+                logger.info(f"  Key {i+1}: '{key.key_name}' (value redacted, "
+                           f"detection_conf: {key.confidence:.3f}, value_conf: {key.value_confidence:.3f})")
 
                 confidence = enhanced_confidences.get(key.key_name)
                 if confidence:
                     logger.info(f"    Enhanced Confidence: {confidence.overall_confidence:.3f} "
                                f"(reliable: {confidence.is_reliable}, needs_review: {confidence.needs_review})")
-                    logger.info(f"    Explanation: {confidence.explanation[:100]}...")
 
             logger.info(f"Processing Summary: {processing_summary}")
             logger.info("=== END KEY INJECTION FINAL RESULTS ===")

@@ -3,7 +3,7 @@
 # Database Setup Script for OSINT Testing
 # This script initializes the MySQL database for all 3 instances
 
-set -e
+set -euo pipefail
 
 # Colors
 RED='\033[0;31m'
@@ -44,11 +44,16 @@ else
 fi
 
 # Database configuration (with defaults if not in .env)
-DB_HOST="${DB_HOST:-localhost}"
+DB_HOST="${DB_HOST:-127.0.0.1}"
 DB_PORT="${DB_PORT:-3306}"
 DB_USER="${DB_USER:-osint_user}"
-DB_PASSWORD="${DB_PASSWORD:-osint_password}"
+DB_PASSWORD="${DB_PASSWORD:-}"
 DB_ROOT_PASSWORD="${DB_ROOT_PASSWORD:-}"
+
+if [ -z "$DB_PASSWORD" ] && [ -z "$DB_ROOT_PASSWORD" ]; then
+    print_error "DB_PASSWORD (or DB_ROOT_PASSWORD) must be set in deploy/.env or environment"
+    exit 1
+fi
 
 # OSSPEP database configuration
 OSSPEP_DB_NAME="${OSSPEP_DB_NAME:-osspep}"
@@ -65,18 +70,14 @@ check_mysql() {
 }
 
 check_mysql_server() {
-    local mysql_cmd="mysql -h $DB_HOST -P $DB_PORT"
-
+    local db_user="$DB_USER"
+    local db_pass="$DB_PASSWORD"
     if [ -n "$DB_ROOT_PASSWORD" ]; then
-        mysql_cmd="$mysql_cmd -u root -p$DB_ROOT_PASSWORD"
-    else
-        mysql_cmd="$mysql_cmd -u $DB_USER"
-        if [ -n "$DB_PASSWORD" ]; then
-            mysql_cmd="$mysql_cmd -p$DB_PASSWORD"
-        fi
+        db_user="root"
+        db_pass="$DB_ROOT_PASSWORD"
     fi
 
-    if ! $mysql_cmd -e "SELECT 1" --silent 2>/dev/null; then
+    if ! MYSQL_PWD="$db_pass" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$db_user" -e "SELECT 1" --silent 2>/dev/null; then
         print_error "Cannot connect to MySQL server at $DB_HOST:$DB_PORT"
         print_info "Please check your credentials and ensure MySQL server is running"
         exit 1
@@ -85,21 +86,16 @@ check_mysql_server() {
 }
 
 create_databases() {
-    print_info "Setting up 3 separate databases: ${DB_NAMES[@]}..."
+    print_info "Setting up 3 separate databases: ${DB_NAMES[*]}..."
     print_info "Note: Databases are assumed to already exist. Only tables will be dropped and recreated."
     print_info "For OSSPEP database ($OSSPEP_DB_NAME), tables will only be created if they don't exist."
-
-    local mysql_cmd="mysql -h $DB_HOST -P $DB_PORT -u $DB_USER"
-    if [ -n "$DB_PASSWORD" ]; then
-        mysql_cmd="$mysql_cmd -p$DB_PASSWORD"
-    fi
 
     # For main app databases: drop and recreate all tables
     for db_name in "${DB_NAMES[@]}"; do
         print_info "Setting up database: $db_name"
 
         # Check if database exists
-        if ! $mysql_cmd -e "USE $db_name" 2>/dev/null; then
+        if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -e "USE $db_name" 2>/dev/null; then
             print_warning "Database $db_name does not exist. Please create it first."
             print_info "You can create it with: CREATE DATABASE $db_name CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
             exit 1
@@ -107,21 +103,21 @@ create_databases() {
 
         # Drop all existing tables
         print_info "Dropping existing tables in $db_name..."
-        $mysql_cmd "$db_name" -e "SET FOREIGN_KEY_CHECKS=0;" 2>/dev/null || true
-        TABLES=$($mysql_cmd "$db_name" -e "SHOW TABLES;" 2>/dev/null | tail -n +2)
+        MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" -e "SET FOREIGN_KEY_CHECKS=0;" 2>/dev/null || true
+        TABLES=$(MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" -e "SHOW TABLES;" 2>/dev/null | tail -n +2)
         if [ -n "$TABLES" ]; then
-            echo "$TABLES" | while read TABLE; do
-                $mysql_cmd "$db_name" -e "DROP TABLE IF EXISTS \`$TABLE\`;" 2>/dev/null || true
+            echo "$TABLES" | while read -r TABLE; do
+                MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" -e "DROP TABLE IF EXISTS \`$TABLE\`;" 2>/dev/null || true
             done
         fi
-        $mysql_cmd "$db_name" -e "SET FOREIGN_KEY_CHECKS=1;" 2>/dev/null || true
+        MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" -e "SET FOREIGN_KEY_CHECKS=1;" 2>/dev/null || true
 
         print_success "Database ready: $db_name"
     done
 
     # Check OSSPEP database exists
     print_info "Checking OSSPEP database: $OSSPEP_DB_NAME"
-    if ! $mysql_cmd -e "USE $OSSPEP_DB_NAME" 2>/dev/null; then
+    if ! MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -e "USE $OSSPEP_DB_NAME" 2>/dev/null; then
         print_warning "OSSPEP database $OSSPEP_DB_NAME does not exist. Please create it first."
         print_info "You can create it with: CREATE DATABASE $OSSPEP_DB_NAME CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
         exit 1
@@ -142,20 +138,11 @@ load_schemas() {
     for db_name in "${DB_NAMES[@]}"; do
         print_info "Loading schema into $db_name..."
 
-        # Use mysql with password option, show actual error if it fails
-        if [ -n "$DB_PASSWORD" ]; then
-            mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" "$db_name" < "$SCHEMA_FILE" || {
-                print_error "Failed to load schema into $db_name"
-                print_error "Check the error message above for details"
-                exit 1
-            }
-        else
-            mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" < "$SCHEMA_FILE" || {
-                print_error "Failed to load schema into $db_name"
-                print_error "Check the error message above for details"
-                exit 1
-            }
-        fi
+        MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" < "$SCHEMA_FILE" || {
+            print_error "Failed to load schema into $db_name"
+            print_error "Check the error message above for details"
+            exit 1
+        }
 
         print_success "Schema loaded into $db_name"
     done
@@ -167,14 +154,16 @@ verify_tables() {
     for db_name in "${DB_NAMES[@]}"; do
         print_info "Verifying $db_name..."
 
-        local tables=$(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" "$db_name" -e "SHOW TABLES;" 2>/dev/null | tail -n +2)
+        local tables
+        tables=$(MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$db_name" -e "SHOW TABLES;" 2>/dev/null | tail -n +2)
 
         if [ -z "$tables" ]; then
             print_error "No tables found in $db_name"
             exit 1
         fi
 
-        local table_count=$(echo "$tables" | wc -l | tr -d ' ')
+        local table_count
+        table_count=$(echo "$tables" | wc -l | tr -d ' ')
         print_success "$db_name has $table_count tables"
     done
 }
@@ -189,7 +178,7 @@ show_connection_info() {
     echo -e "  Host:     $DB_HOST"
     echo -e "  Port:     $DB_PORT"
     echo -e "  User:     $DB_USER"
-    echo -e "  Password: $DB_PASSWORD"
+    echo -e "  Password: [redacted]"
     echo ""
     echo -e "${YELLOW}Main App Databases (tables dropped & recreated):${NC}"
     echo -e "  Instance 1: ${DB_NAMES[0]}"
@@ -201,10 +190,10 @@ show_connection_info() {
     echo -e "  Note: Tables are NEVER dropped or truncated in OSSPEP database"
     echo ""
     echo -e "${YELLOW}Test Connections:${NC}"
-    echo -e "  mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASSWORD ${DB_NAMES[0]}"
-    echo -e "  mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASSWORD ${DB_NAMES[1]}"
-    echo -e "  mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASSWORD ${DB_NAMES[2]}"
-    echo -e "  mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASSWORD $OSSPEP_DB_NAME"
+    echo -e "  MYSQL_PWD=*** mysql -h $DB_HOST -P $DB_PORT -u $DB_USER ${DB_NAMES[0]}"
+    echo -e "  MYSQL_PWD=*** mysql -h $DB_HOST -P $DB_PORT -u $DB_USER ${DB_NAMES[1]}"
+    echo -e "  MYSQL_PWD=*** mysql -h $DB_HOST -P $DB_PORT -u $DB_USER ${DB_NAMES[2]}"
+    echo -e "  MYSQL_PWD=*** mysql -h $DB_HOST -P $DB_PORT -u $DB_USER $OSSPEP_DB_NAME"
     echo ""
     echo -e "${BLUE}Note:${NC} Each OSINT instance has its own separate database"
     echo ""

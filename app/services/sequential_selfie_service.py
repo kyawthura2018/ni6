@@ -114,7 +114,7 @@ class SequentialSelfieService:
                     other_checks={}
                 )
 
-            self.logger.info(f"Found OTP record for mobile_number: {otp_record.get('mobile_number')}")
+            self.logger.info(f"Found OTP record for public_key: {client_public_key[:16]}...")
 
             # Note: user_identity_id will be determined after duplicate face check
             user_identity_id = None
@@ -186,7 +186,9 @@ class SequentialSelfieService:
 
             if verification_result.face_embedding:
                 duplicate_match = face_biometrics_repo.check_duplicate_embedding(
-                    face_embedding=verification_result.face_embedding
+                    face_embedding=verification_result.face_embedding,
+                    distance_threshold=0.30,
+                    model_name=get_model_name(),
                 )
 
                 if duplicate_match:
@@ -203,7 +205,27 @@ class SequentialSelfieService:
                             user_identity_id = matched_user_identity_id
                             self.logger.info(f"Selfie resubmission detected for user: {user_identity_id[:16]}...")
                         else:
-                            # Different device (public_key) but same face - MULTI-DEVICE LINK
+                            # Different device (public_key) but same face - require registered mobile match
+                            existing_keys = self.user_key_repository.get_keys_by_identity_id(
+                                matched_user_identity_id
+                            )
+                            registered_mobiles = {
+                                k.get('mobile_number') for k in existing_keys if k.get('mobile_number')
+                            }
+                            if registered_mobiles and otp_record.get('mobile_number') not in registered_mobiles:
+                                self.otp_repository.delete_otp_by_public_key(client_public_key)
+                                return SequentialJobResponse(
+                                    result=False,
+                                    job_id=job_id,
+                                    verification_state=0,
+                                    sequence_no=0,
+                                    processing_time_seconds=round(time.time() - start_time, 2),
+                                    error="Duplicate face detected - registered phone number mismatch",
+                                    error_code=DocumentErrorCode.SELFIE_DUPLICATE_FACE,
+                                    extracted_data=extracted_data,
+                                    forgery_checks=forgery_checks,
+                                    other_checks=other_checks,
+                                )
                             is_multi_device_link = True
                             user_identity_id = matched_user_identity_id
                             self.logger.info(
@@ -334,25 +356,21 @@ class SequentialSelfieService:
 
             self.logger.info(f"✅ Moved pending key to user_keys for public_key: {client_public_key[:16]}...")
 
-            # Step 7: Mark OTP as verified (but DON'T delete yet - wait for user key creation)
-            if verification_result.extracted_otp and otp_record.get('mobile_number'):
-                self.otp_repository.mark_otp_verified(otp_record['mobile_number'])
+            # Step 7: Broadcast OTP verification AFTER user key creation
+            if verification_result.extracted_otp and self.otp_broadcast_service:
+                try:
+                    asyncio.create_task(
+                        self.otp_broadcast_service.broadcast_otp_verified(client_public_key)
+                    )
+                except Exception as sync_error:
+                    self.logger.error(f"Failed to broadcast OTP verification: {sync_error}")
 
-                # Broadcast verification to peer instances
-                if self.otp_broadcast_service:
-                    try:
-                        asyncio.create_task(self.otp_broadcast_service.broadcast_otp_verified(otp_record['mobile_number']))
-                    except Exception as sync_error:
-                        self.logger.error(f"Failed to broadcast OTP verification: {sync_error}")
-
-            # Step 7.5: Delete OTP AFTER user key is successfully created
-            # This prevents the authentication gap where OTP is deleted but user_key doesn't exist yet
-            if otp_record.get('mobile_number'):
-                deleted = self.otp_repository.delete_otp(otp_record['mobile_number'])
-                if deleted:
-                    self.logger.info(f"✅ OTP deleted AFTER user key creation for mobile: {otp_record['mobile_number']}")
-                else:
-                    self.logger.warning(f"Failed to delete OTP for mobile: {otp_record['mobile_number']}")
+            # Step 7.5: Delete OTP AFTER user key is successfully created (scoped by public_key)
+            deleted = self.otp_repository.delete_otp_by_public_key(client_public_key)
+            if deleted:
+                self.logger.info(f"OTP deleted AFTER user key creation for {client_public_key[:16]}...")
+            else:
+                self.logger.warning(f"Failed to delete OTP for {client_public_key[:16]}...")
 
             # Increment verification state (0 -> 1) and sequence_no (0 -> 1)
             # ONLY if this is the first submission for this device
@@ -373,10 +391,10 @@ class SequentialSelfieService:
                     sequence_no=new_seq
                 )
 
-                # Update user_identity_index (overall identity state) to match
-                # Use SET instead of INCREMENT for consistency with per-device state
-                self.user_identity_repo.set_verification_state(user_identity_id, new_state)
-                self.user_identity_repo.set_sequence_no(user_identity_id, new_seq)
+                # Update user_identity_index only for new identities (never downgrade existing KYC state)
+                if not is_multi_device_link:
+                    self.user_identity_repo.set_verification_state(user_identity_id, new_state)
+                    self.user_identity_repo.set_sequence_no(user_identity_id, new_seq)
 
                 self.logger.info(
                     f"First selfie submission for device - state updated to {new_state}. "

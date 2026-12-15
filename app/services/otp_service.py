@@ -5,12 +5,13 @@ Unified service for OTP generation, verification, and signed request processing.
 """
 
 import asyncio
+import hmac
 import uuid
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
 
 from app.core.logger import get_logger
-from app.core.key.ecdsa_recovery import ECDSARecovery
+from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
 from app.core.key.hybrid_crypto import HybridCrypto
 from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_key_repository import UserKeyRepository
@@ -72,7 +73,7 @@ class OTPService:
             }
         """
         try:
-            # Step 1: Verify signature
+            # Step 1: Verify signature & enforce replay protection
             message = f"otp:{timestamp}"
             if not ECDSARecovery.verify_signature(
                 message=message,
@@ -82,6 +83,11 @@ class OTPService:
             ):
                 self.logger.warning(f"Signature verification failed for {client_public_key[:16]}...")
                 return {'success': False, 'error': 'Invalid signature'}
+
+            if not signature_replay_guard.check_and_record(
+                client_public_key, message, signature_r, signature_s
+            ):
+                return {'success': False, 'error': 'Signature expired or replayed'}
 
             self.logger.info(f"✅ Signature verified for {client_public_key[:16]}...")
 
@@ -274,7 +280,7 @@ class OTPService:
             }
         """
         try:
-            # Verify signature
+            # Verify signature & enforce replay protection
             message = f"otp:{timestamp}"
             if not ECDSARecovery.verify_signature(
                 message=message,
@@ -283,6 +289,11 @@ class OTPService:
                 public_key=client_public_key
             ):
                 return {'success': False, 'error': 'Invalid signature'}
+
+            if not signature_replay_guard.check_and_record(
+                client_public_key, message, signature_r, signature_s
+            ):
+                return {'success': False, 'error': 'Signature expired or replayed'}
 
             self.logger.info(f"✅ Recovery signature verified for {client_public_key[:16]}...")
 
@@ -453,19 +464,20 @@ class OTPService:
             # Increment attempts
             self.otp_repo.increment_otp_attempts(public_key, identifier_type='public_key')
 
-            # Verify OTP code
-            if stored_otp.get('random_number') == otp_code:
+            # Verify OTP code with constant-time comparison
+            expected_code = stored_otp.get('random_number') or ""
+            if expected_code and hmac.compare_digest(expected_code, str(otp_code or "")):
                 # Mark as verified
                 self.otp_repo.mark_otp_verified_by_public_key(public_key)
 
                 # Broadcast verification to peer instances
                 if self.otp_broadcast_service:
                     try:
-                        asyncio.create_task(self.otp_broadcast_service.broadcast_otp_verified(public_key, "public_key"))
+                        asyncio.create_task(self.otp_broadcast_service.broadcast_otp_verified(public_key))
                     except Exception as sync_error:
                         self.logger.error(f"Failed to broadcast OTP verification: {sync_error}")
 
-                self.logger.info(f"✅ OTP verified for {public_key[:16]}...")
+                self.logger.info(f"OTP verified for {public_key[:16]}...")
 
                 return {
                     'valid': True,
@@ -525,7 +537,7 @@ class OTPService:
         expiry_minutes = aws_settings.otp_expiry_minutes
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
 
-        self.logger.info(f"Generated gesture OTP: {otp_code} for {client_public_key[:16]}...")
+        self.logger.info(f"Generated gesture OTP for {client_public_key[:16]}...")
 
         return {
             'otp': otp_code,

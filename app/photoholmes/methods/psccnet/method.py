@@ -123,7 +123,7 @@ class PSCCNet(BaseTorchMethod):
 
         # load weights
         if weights_path is not None:
-            net_state_dict = torch.load(weights_path, map_location=self.device)
+            net_state_dict = torch.load(weights_path, map_location=self.device, weights_only=True)
             net.load_state_dict(net_state_dict)
         else:
             logger.warning(

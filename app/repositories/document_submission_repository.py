@@ -12,11 +12,20 @@ from .base_repository import BaseRepository
 # Lazy import get_ecies_encryption_service to avoid circular import with app.services
 
 
-# Fields to exclude from database storage due to size limits
+# Fields to exclude from database storage due to size or secret sensitivity
 LARGE_FIELDS = {
     'encrypted_payload',      # Base64 encrypted video/image files (can be 50MB+)
     'encrypted_archive',      # Legacy encrypted zip archive (can be large)
     'encrypted_key',          # AES key (not needed in DB, kept for worker)
+    'key_iv',
+    'payload_iv',
+    'iv',
+    'secret_share',
+    'client_secret_share',
+    'encrypted_secret_share',
+    'otp_code',
+    'otp_number',
+    'random_number',
 }
 
 

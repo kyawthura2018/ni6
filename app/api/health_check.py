@@ -203,7 +203,7 @@ async def gpu_health_check() -> Dict[str, Any]:
             "status": "error",
             "timestamp": datetime.now().isoformat(),
             "gpu_available": False,
-            "error": str(e),
+            "error": "GPU health check failed",
             "warnings": ["GPU health check failed - see logs for details"],
             "recommendations": ["Check GPU driver installation and CUDA availability"]
         }

@@ -10,11 +10,12 @@ venv/
 *.env
 .DS_Store
 .env
+!*.env.example
+!.env.example
 *.egg-info/
 .ruff_cache
 uploads/
 chromadb/
-poetry.lock
 .vscode/
 .claude/
 .agent/

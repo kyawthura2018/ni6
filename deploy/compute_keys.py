@@ -12,8 +12,8 @@ Usage:
 
 import base64
 import secrets
-from ecdsa import SECP256k1, SigningKey
-from ecdsa.util import randrange_from_seed__trytryagain
+from cryptography.hazmat.primitives.asymmetric import ec
+from app.core.key.secp256k1 import SECP256K1_ORDER, _randrange_from_seed_compat
 
 
 def generate_random_seed_and_public_key() -> tuple[str, str]:
@@ -23,17 +23,15 @@ def generate_random_seed_and_public_key() -> tuple[str, str]:
     Returns:
         Tuple of (base64_seed, hex_public_key)
     """
-    # Generate 32 cryptographically secure random bytes
     seed_bytes = secrets.token_bytes(32)
-    seed_b64 = base64.b64encode(seed_bytes).decode('ascii')
+    seed_b64 = base64.b64encode(seed_bytes).decode("ascii")
 
-    # Compute public key from seed (same method as KeyPair.generate_secp256k1_keys)
-    secret_exponent = randrange_from_seed__trytryagain(seed_bytes, SECP256k1.order)
-    private_key = SigningKey.from_secret_exponent(secret_exponent, curve=SECP256k1)
-    public_key = private_key.get_verifying_key()
-
-    # Use uncompressed format (64 bytes = 128 hex chars) to match existing implementation
-    public_key_hex = public_key.to_string().hex()
+    secret_exponent = _randrange_from_seed_compat(seed_bytes, SECP256K1_ORDER)
+    private_key = ec.derive_private_key(secret_exponent, ec.SECP256K1())
+    pub_nums = private_key.public_key().public_numbers()
+    public_key_hex = (
+        pub_nums.x.to_bytes(32, "big").hex() + pub_nums.y.to_bytes(32, "big").hex()
+    )
 
     return seed_b64, public_key_hex
 
@@ -48,8 +46,6 @@ def main():
         seeds.append(seed)
         public_keys.append(pub_key)
 
-    # Output bash variable assignments (simple format that works with eval)
-    # Use space-separated strings that can be split into arrays
     print(f'GENERATED_SEEDS="{" ".join(seeds)}"')
     print(f'GENERATED_PUBLIC_KEYS="{" ".join(public_keys)}"')
 

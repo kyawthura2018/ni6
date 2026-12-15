@@ -179,7 +179,8 @@ class KeyRecoveryService:
 
         match_result = self.face_biometrics_repo.find_matching_identity(
             new_embedding,
-            distance_threshold=distance_threshold
+            distance_threshold=distance_threshold,
+            model_name=get_model_name()
         )
 
         if not match_result:
@@ -202,6 +203,20 @@ class KeyRecoveryService:
 
         if not all_keys:
             raise KeyRecoveryError(f"No secret shares found for identity_id: {identity_id}")
+
+        # Security: Ensure OTP phone number matches one of the identity's registered keys
+        all_identity_keys = (
+            all_keys if not api_url
+            else self.user_key_repo.get_keys_by_identity_id(identity_id)
+        )
+        registered_mobiles = {
+            k.get('mobile_number') for k in all_identity_keys if k.get('mobile_number')
+        }
+        if registered_mobiles and verification_result.mobile_number not in registered_mobiles:
+            self.selfie_verification.otp_repository.delete_otp_by_public_key(temp_public_key)
+            raise KeyRecoveryError(
+                "OTP phone number does not match the matched identity"
+            )
 
         self.logger.info(f"Found {len(all_keys)} keys for identity {identity_id[:16]}...")
 
@@ -236,6 +251,9 @@ class KeyRecoveryService:
             new_embedding
         )
 
+        # Clean up single-use recovery OTP scoped by temp_public_key
+        self.selfie_verification.otp_repository.delete_otp_by_public_key(temp_public_key)
+
         return {
             'success': True,
             'identity_id': identity_id,
@@ -265,11 +283,8 @@ class KeyRecoveryService:
             self.logger.info("Decrypted secret share from storage")
 
             # Step 2: Generate ephemeral keypair for THIS share
-            from ecdsa import SigningKey, SECP256k1
-            ephemeral_private = SigningKey.generate(curve=SECP256k1)
-            ephemeral_public = ephemeral_private.get_verifying_key()
-            ephemeral_public_hex = ephemeral_public.to_string().hex()
-            ephemeral_private_hex = ephemeral_private.to_string().hex()
+            from app.core.key.secp256k1 import KeyPair
+            ephemeral_private_hex, ephemeral_public_hex = KeyPair.generate_ephemeral_secp256k1_keys()
 
             # Step 3: ECIES-encrypt with temp_public_key (not server's key)
             encrypted_result = self.scalsa20_crypto.encrypt_message(
@@ -367,7 +382,7 @@ class KeyRecoveryService:
             # The identity_id will be obtained from face matching later
             verification_result = await self.selfie_verification.verify_selfie(
                 selfie_bytes=selfie_bytes,
-                public_key=None,  # No registered key for OTP validation - use recovery flow
+                public_key=temp_public_key,
                 otp_code=otp_code,
                 filename=filename,
                 require_otp=True
@@ -397,7 +412,8 @@ class KeyRecoveryService:
 
         match_result = self.face_biometrics_repo.find_matching_identity(
             new_embedding,
-            distance_threshold=distance_threshold
+            distance_threshold=distance_threshold,
+            model_name=get_model_name()
         )
 
         if not match_result:
@@ -423,6 +439,20 @@ class KeyRecoveryService:
 
         if not all_keys:
             raise KeyRecoveryError(f"No secret shares found for identity_id: {identity_id}")
+
+        # Security: Ensure OTP phone number matches one of the identity's registered keys
+        all_identity_keys = (
+            all_keys if not api_url
+            else self.user_key_repo.get_keys_by_identity_id(identity_id)
+        )
+        registered_mobiles = {
+            k.get('mobile_number') for k in all_identity_keys if k.get('mobile_number')
+        }
+        if registered_mobiles and verification_result.mobile_number not in registered_mobiles:
+            self.selfie_verification.otp_repository.delete_otp_by_public_key(temp_public_key)
+            raise KeyRecoveryError(
+                "OTP phone number does not match the matched identity"
+            )
 
         self.logger.info(f"Found {len(all_keys)} keys for identity {identity_id[:16]}...")
 
@@ -456,6 +486,9 @@ class KeyRecoveryService:
             identity_id,
             new_embedding
         )
+
+        # Clean up single-use recovery OTP scoped by temp_public_key
+        self.selfie_verification.otp_repository.delete_otp_by_public_key(temp_public_key)
 
         return {
             'success': True,

@@ -180,9 +180,18 @@ class GenericDocumentService:
                     detection_result=detection_result,
                 )
 
-            # Step 4: Run PhotoHolmes forgery detection
+            # Step 4: Run PhotoHolmes forgery detection (fail closed unless skipped in config)
             forgery_checks = None
-            if self.photoholmes_service:
+            photoholmes_svc = self.photoholmes_service
+            if photoholmes_svc is None and not verification_settings.skip_photoholmes:
+                try:
+                    from app.services import comprehensive_photoholmes_service
+                    photoholmes_svc = comprehensive_photoholmes_service
+                except Exception as ph_err:
+                    raise RuntimeError(f"PhotoHolmes service unavailable: {ph_err}") from ph_err
+
+            if photoholmes_svc:
+                self.photoholmes_service = photoholmes_svc
                 forgery_checks = await self._run_forgery_detection(
                     file_data=file_data,
                     detection_result=detection_result,
@@ -927,10 +936,11 @@ class GenericDocumentService:
                 )
                 return forgery_result.model_dump() if hasattr(forgery_result, 'model_dump') else None
 
-        except Exception as e:
-            self.logger.warning(f"PhotoHolmes check failed: {e}")
+            raise RuntimeError("PhotoHolmes returned empty result")
 
-        return None
+        except Exception as e:
+            self.logger.error(f"PhotoHolmes check failed: {e}")
+            raise RuntimeError(f"PhotoHolmes forgery detection failed: {e}") from e
 
     def _validate_forgery_result(
         self,

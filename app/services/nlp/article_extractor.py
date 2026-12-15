@@ -104,15 +104,15 @@ class ArticleExtractor:
             self.logger.debug(f"Extracting article from {url} (attempt {retry_count + 1}/{self.max_retries + 1})")
 
             def fetch_with_headers():
-                """Fetch URL with custom headers."""
-                import requests
-                response = requests.get(
+                """Fetch URL safely with SSRF guard and bounded response size."""
+                from app.utils.ssrf_guard import safe_http_get_bytes
+                raw_bytes, resp_headers = safe_http_get_bytes(
                     url,
+                    max_bytes=2 * 1024 * 1024,
+                    timeout=float(timeout),
                     headers={'User-Agent': user_agent},
-                    timeout=timeout
                 )
-                response.raise_for_status()
-                return response.text, response.headers
+                return raw_bytes.decode('utf-8', errors='replace'), resp_headers
 
             downloaded, headers = await asyncio.to_thread(fetch_with_headers)
 

@@ -98,6 +98,9 @@ class SequentialBankStatementService(DocumentProcessorBase):
             import fitz
 
             doc = fitz.open(stream=file_bytes, filetype="pdf")
+            if doc.page_count == 0 or doc.page_count > 20:
+                doc.close()
+                return
             text = "\n".join(page.get_text() for page in doc)
             doc.close()
 
@@ -825,6 +828,9 @@ class SequentialBankStatementService(DocumentProcessorBase):
             try:
                 import fitz
                 doc = fitz.open(stream=file_bytes, filetype="pdf")
+                if doc.page_count == 0 or doc.page_count > 20:
+                    doc.close()
+                    return False, 0.0
                 text = "\n".join(page.get_text() for page in doc)
                 doc.close()
                 if re.search(r'\b(?:account|statement|balance|currency|branch)\b', text, re.IGNORECASE):
@@ -844,7 +850,7 @@ class SequentialBankStatementService(DocumentProcessorBase):
             return lap_var >= min_sharpness, lap_var
         except Exception as e:
             self.logger.warning(f"Bank statement sharpness check failed: {e}")
-            return True, 100.0
+            return False, 0.0
 
     # ============================================================
     # SHARED VALIDATION (used by both endpoint and test script)
@@ -979,9 +985,10 @@ class SequentialBankStatementService(DocumentProcessorBase):
 
         # Use the SINGLE ENTRY POINT - same as test script
         # This ensures exact same behavior between API and tests
-        validation_result = await SequentialBankStatementService.extract_from_file(
+        validation_result = await self.validate_from_file(
             file_bytes=image_bytes,
-            filename=filename
+            filename=filename,
+            skip_photoholmes=bool(getattr(self._get_verification_settings(), 'skip_photoholmes', False)),
         )
 
         # ============================================================
@@ -1047,6 +1054,11 @@ class SequentialBankStatementService(DocumentProcessorBase):
         current_seq = self.state_service.get_sequence_no(client_public_key)
         new_state = current_state
         new_seq = current_seq
+
+        # Persist bank_statement_date on user_identity_index for expiry tracking
+        parsed_stmt_date = self._parse_statement_date(extracted_data.get('statement_date'))
+        if parsed_stmt_date is not None:
+            user_identity_repo.update_bank_statement_date(user_identity_id, parsed_stmt_date)
 
         # Only increment if at the expected state (not resubmission)
         expected_state = self.state_service.EXPECTED_STATE.get("bank_statement")
@@ -1201,10 +1213,16 @@ class SequentialBankStatementService(DocumentProcessorBase):
                 self.logger.info("Converting PDF page 1 to JPEG for vision model")
                 import fitz  # PyMuPDF
                 doc = fitz.open(stream=file_bytes, filetype="pdf")
+                if doc.page_count == 0 or doc.page_count > 20:
+                    count = doc.page_count
+                    doc.close()
+                    raise ValueError(f"PDF page count {count} out of allowed bounds (1..20)")
                 page = doc[0]  # First page only
 
-                # Render page to image at high resolution
-                mat = fitz.Matrix(2.0, 2.0)
+                # Clamp zoom so rendered page dimensions never exceed 4096 px
+                rect = page.rect
+                zoom = min(2.0, 4096.0 / max(float(rect.width), float(rect.height), 1.0))
+                mat = fitz.Matrix(zoom, zoom)
                 pix = page.get_pixmap(matrix=mat)
                 image_bytes = pix.tobytes("jpeg")
                 doc.close()
@@ -1231,6 +1249,34 @@ class SequentialBankStatementService(DocumentProcessorBase):
                 result['error_code'] = DocumentErrorCode.QUALITY_CHECK_FAILED
                 result['elapsed_seconds'] = time.time() - start_time
                 return result
+
+            # Step 1c: Run PhotoHolmes forgery detection when enabled (fail closed on error or forgery)
+            if not skip_photoholmes:
+                try:
+                    from app.services import comprehensive_photoholmes_service
+                    ph_res = await comprehensive_photoholmes_service.run_all_methods(
+                        image_bytes=image_bytes,
+                        document_type="bank_statement",
+                    )
+                    ph_dict = ph_res.model_dump() if hasattr(ph_res, "model_dump") else (ph_res or {})
+                    detections = ph_dict.get("methods_with_detections", 0)
+                    threshold = getattr(self._get_verification_settings(), "forgery_detection_threshold", 3)
+                    result['validation_results']['photoholmes'] = {
+                        'valid': detections < threshold,
+                        'detections': detections,
+                        'threshold': threshold,
+                    }
+                    if detections >= threshold:
+                        result['error_message'] = f"Forgery detected by {detections} PhotoHolmes methods"
+                        result['error_code'] = DocumentErrorCode.LOGICAL_FORGERY_DETECTED
+                        result['elapsed_seconds'] = time.time() - start_time
+                        return result
+                except Exception as ph_err:
+                    self.logger.error(f"Bank statement PhotoHolmes check failed: {ph_err}")
+                    result['error_message'] = "Forgery detection failed during bank statement verification"
+                    result['error_code'] = DocumentErrorCode.LOGICAL_FORGERY_DETECTED
+                    result['elapsed_seconds'] = time.time() - start_time
+                    return result
 
             # Step 2: Qwen3.5-VL Direct Extraction
             # Extract all fields directly from image using vision LLM
@@ -1447,14 +1493,17 @@ class SequentialBankStatementService(DocumentProcessorBase):
             self.logger.info("Input is PDF - converting to image...")
 
             pdf_doc = fitz.open(stream=image_bytes, filetype="pdf")
-            if len(pdf_doc) == 0:
-                raise ValueError("PDF has no pages")
+            if len(pdf_doc) == 0 or len(pdf_doc) > 20:
+                count = len(pdf_doc)
+                pdf_doc.close()
+                raise ValueError(f"PDF page count {count} out of allowed bounds (1..20)")
 
             page = pdf_doc[0]
 
-            # Render at appropriate DPI for quality
-            dpi = 150
-            pix = page.get_pixmap(dpi=dpi)
+            # Clamp rasterization scale so dimensions never exceed 4096 px per side
+            rect = page.rect
+            scale = min(150.0 / 72.0, 4096.0 / max(float(rect.width), float(rect.height), 1.0))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
 
             # Convert to PIL Image
             img_data = pix.tobytes("png")

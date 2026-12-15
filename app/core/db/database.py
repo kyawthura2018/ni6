@@ -1,6 +1,7 @@
 import mysql.connector
 from mysql.connector import pooling, Error
 import os
+import re
 import threading
 from contextlib import contextmanager
 from dotenv import load_dotenv
@@ -9,8 +10,42 @@ from app.core.logger import get_logger
 load_dotenv(override=False)  # Don't override command-line env vars with .env file
 logger = get_logger()
 
+_VALID_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _build_ssl_config() -> dict:
+    """
+    Build TLS configuration dictionary for mysql.connector connections.
+
+    Controlled via ``DB_SSL_ENABLED`` (default ``false`` for local MariaDB socket/dev):
+    when enabled, verifies server certificate via ``DB_SSL_CA`` / system trust store.
+    """
+    ssl_enabled = os.getenv("DB_SSL_ENABLED", "false").lower() == "true"
+    if not ssl_enabled:
+        return {"ssl_disabled": True, "ssl_verify_cert": False}
+
+    cfg = {
+        "ssl_disabled": False,
+        "ssl_verify_cert": os.getenv("DB_SSL_VERIFY_CERT", "true").lower() == "true",
+        "ssl_verify_identity": os.getenv("DB_SSL_VERIFY_IDENTITY", "true").lower() == "true",
+    }
+    for env_key, opt_key in (
+        ("DB_SSL_CA", "ssl_ca"),
+        ("DB_SSL_CERT", "ssl_cert"),
+        ("DB_SSL_KEY", "ssl_key"),
+    ):
+        val = os.getenv(env_key)
+        if val:
+            cfg[opt_key] = val
+    return cfg
+
+
 def create_database_if_not_exists(host, user, password, database_name, port=3306):
     try:
+        if not database_name or not _VALID_DB_NAME_RE.match(database_name):
+            raise ValueError(f"Invalid database name: {database_name!r}")
+
+        ssl_cfg = _build_ssl_config()
         # Check if host is a socket path
         if host and host.startswith('/'):
             # Socket connection
@@ -22,13 +57,13 @@ def create_database_if_not_exists(host, user, password, database_name, port=3306
             # TCP connection
             conn = mysql.connector.connect(
                 host=host, user=user, password=password, port=port,
-                ssl_disabled=True, ssl_verify_cert=False
+                **ssl_cfg
             )
         cursor = conn.cursor()
 
-        # Create database if not exists
+        # Create database if not exists (database_name validated against [A-Za-z0-9_]+)
         cursor.execute(
-            f"CREATE DATABASE IF NOT EXISTS {database_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            f"CREATE DATABASE IF NOT EXISTS `{database_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
         )
         logger.info(f"Database '{database_name}' is ready")
 
@@ -94,9 +129,11 @@ class Database:
                 ):
                     raise Exception("Failed to ensure database exists")
 
-                # Enhanced db_config for better type handling (SSL disabled for MariaDB)
-                # Note: init_command is NOT used with connection pools as it can cause connection failures
-                # Session variables are set when needed via cursor.execute()
+                ssl_cfg = (
+                    {"ssl_disabled": True, "ssl_verify_cert": False}
+                    if (db_host and db_host.startswith('/'))
+                    else _build_ssl_config()
+                )
                 enhanced_config = {
                     **db_config,
                     "autocommit": True,
@@ -105,8 +142,7 @@ class Database:
                     "get_warnings": True,  # Enable warnings for proper handling
                     "raise_on_warnings": False,
                     "connect_timeout": 30,
-                    "ssl_disabled": True,  # SSL never required for MariaDB
-                    "ssl_verify_cert": False,
+                    **ssl_cfg,
                 }
 
                 # Now create connection pool with enhanced configuration
@@ -245,6 +281,11 @@ def get_osspep_db_connection():
 
         # Enhanced config for OSSPEP
         # Note: init_command is NOT used with connection pools as it can cause connection failures
+        osspep_ssl_cfg = (
+            {"ssl_disabled": True, "ssl_verify_cert": False}
+            if (osspep_host and osspep_host.startswith('/'))
+            else _build_ssl_config()
+        )
         enhanced_config = {
             **db_config,
             "autocommit": True,
@@ -253,8 +294,7 @@ def get_osspep_db_connection():
             "get_warnings": True,
             "raise_on_warnings": False,
             "connect_timeout": 30,
-            "ssl_disabled": True,
-            "ssl_verify_cert": False,
+            **osspep_ssl_cfg,
         }
 
         # Create connection pool for OSSPEP

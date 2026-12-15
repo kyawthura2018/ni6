@@ -10,15 +10,28 @@ from dotenv import load_dotenv
 load_dotenv()
 
 def get_connection():
-    """Get a direct database connection."""
+    """Get a direct database connection using env credentials and optional TLS."""
+    password = os.getenv("DB_PASSWORD")
+    if not password:
+        raise RuntimeError("DB_PASSWORD environment variable must be set")
+    ssl_enabled = os.getenv("DB_SSL_ENABLED", "false").lower() == "true"
+    ssl_kwargs = (
+        {
+            "ssl_disabled": False,
+            "ssl_verify_cert": os.getenv("DB_SSL_VERIFY_CERT", "true").lower() == "true",
+            "ssl_verify_identity": os.getenv("DB_SSL_VERIFY_IDENTITY", "true").lower() == "true",
+            **({"ssl_ca": os.getenv("DB_SSL_CA")} if os.getenv("DB_SSL_CA") else {}),
+        }
+        if ssl_enabled
+        else {"ssl_disabled": True, "ssl_verify_cert": False}
+    )
     return mysql.connector.connect(
         host=os.getenv("DB_HOST", "127.0.0.1"),
         port=int(os.getenv("DB_PORT", "3308")),
         user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", "rootpassword"),
+        password=password,
         database=os.getenv("DB_NAME", "osint_db1"),
-        ssl_disabled=True,
-        ssl_verify_cert=False
+        **ssl_kwargs,
     )
 
 def apply_migration():

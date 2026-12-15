@@ -28,8 +28,8 @@ Result: Only user (with their private key) can derive the shared secret and decr
 
 import json
 from typing import Dict, Any, Optional, Union
-from ecdsa import SigningKey, SECP256k1
 from app.core.key.scalsa20_crypto import Scalsa20Crypto
+from app.core.key.secp256k1 import KeyPair
 from app.core import logger
 from app.dto import EncryptedMessageData, DecryptedMessageData
 
@@ -62,16 +62,7 @@ class ECIESEncryptionService:
         Returns:
             Tuple of (private_key_hex, public_key_hex)
         """
-        # Generate new ephemeral keypair
-        ephemeral_private = SigningKey.generate(curve=SECP256k1)
-        ephemeral_public = ephemeral_private.get_verifying_key()
-
-        # Convert to hex
-        private_key_hex = ephemeral_private.to_string().hex()
-        public_key_hex = ephemeral_public.to_string().hex()
-
-        logger.debug(f"Generated ephemeral keypair: {public_key_hex[:16]}...")
-        return private_key_hex, public_key_hex
+        return KeyPair.generate_ephemeral_secp256k1_keys()
 
     def encrypt_for_user_only(
         self,

@@ -1,13 +1,14 @@
 """
 API endpoint for user presence deletion.
 """
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Body, HTTPException, Request, status
 
 from app.dto.delete_user_presence import (
     DeletePresenceRequest,
     DeletePresenceResponse
 )
 from app.services.user_deletion_service import UserDeletionService
+from app import limiter
 from app.core.logger import get_logger
 
 
@@ -44,8 +45,10 @@ router = APIRouter(tags=["User Management"])
     **Warning:** This action is irreversible. All user data will be permanently deleted.
     """
 )
+@limiter.limit("10/hour")
 async def delete_user_presence(
-    request: DeletePresenceRequest
+    request: Request,
+    payload: DeletePresenceRequest = Body(...)
 ) -> DeletePresenceResponse:
     """
     Delete all user presence from the database.
@@ -56,10 +59,10 @@ async def delete_user_presence(
         service = UserDeletionService()
 
         deleted = service.delete_user_presence(
-            message=request.message,
-            signature_r=request.signature.r,
-            signature_s=request.signature.s,
-            public_key=request.public_key
+            message=payload.message,
+            signature_r=payload.signature.r,
+            signature_s=payload.signature.s,
+            public_key=payload.public_key
         )
 
         return DeletePresenceResponse(
@@ -69,10 +72,16 @@ async def delete_user_presence(
         )
 
     except ValueError as e:
-        logger.error(f"User deletion failed: {str(e)}")
+        logger.warning(f"User deletion failed: {type(e).__name__}: {e}")
+        err_lower = str(e).lower()
+        if "signature" in err_lower or "expired" in err_lower or "replayed" in err_lower:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired signature"
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
+            detail="Invalid deletion request"
         )
     except Exception as e:
         logger.error(f"Unexpected error during user deletion: {str(e)}")

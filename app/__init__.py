@@ -4,12 +4,16 @@ _repo_deepface_home = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 if os.path.isdir(os.path.join(_repo_deepface_home, ".deepface")):
     os.environ.setdefault("DEEPFACE_HOME", _repo_deepface_home)
 
+from PIL import Image
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from contextlib import asynccontextmanager
@@ -21,12 +25,12 @@ import base64
 logger = logging.getLogger(__name__)
 
 
-# Initialize rate limiter with in-memory storage
+# Initialize rate limiter with in-memory storage (headers_enabled=False supports Pydantic return models)
 limiter = Limiter(
     key_func=get_remote_address,
     storage_uri="memory://",
     default_limits=["100/hour"],
-    headers_enabled=True  # Include rate limit headers in response
+    headers_enabled=False
 )
 
 
@@ -271,17 +275,49 @@ async def lifespan(app: FastAPI):
         logger.error(f"Error during job system shutdown: {e}")
 
 
+_enable_docs = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+
 app = FastAPI(
     title="IM-OSINT API",
     description="API for IM-OSINT - KYC analyze and verify service",
     version="0.1.0",
     lifespan=lifespan,
-    default_response_class=SafeJSONResponse
+    default_response_class=SafeJSONResponse,
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
 )
 
-# Add rate limiter to app state
+# Add rate limiter state and middleware
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SlowAPIMiddleware)
+
+_MAX_REQUEST_BODY_BYTES = int(float(os.getenv("MAX_REQUEST_BODY_MB", "35")) * 1024 * 1024)
+
+
+@app.middleware("http")
+async def security_and_body_limit_middleware(request: Request, call_next):
+    """Enforce bounded request body size and attach security headers."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > _MAX_REQUEST_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request payload too large"},
+                )
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    if os.getenv("ENABLE_HSTS", "false").lower() == "true" or request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 # Global exception handlers
@@ -327,13 +363,16 @@ async def general_exception_handler(request, exc: Exception):
         content={"detail": safe_jsonable_encoder("Internal server error")}
     )
 
-# Add CORS middleware
+# Add CORS middleware configured explicitly from CORS_ALLOWED_ORIGINS
+_raw_cors_origins = os.getenv("CORS_ALLOWED_ORIGINS", "")
+_cors_origins = [o.strip() for o in _raw_cors_origins.split(",") if o.strip()]
+_allow_credentials = bool(_cors_origins) and "*" not in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific origins
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=_allow_credentials,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Internal-Timestamp", "X-Internal-Nonce", "X-Internal-Signature", "X-Internal-Server-Key"],
 )
 
 # Database connection pool is available via get_db_connection()

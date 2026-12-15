@@ -100,6 +100,29 @@ check_file_exists_and_valid() {
     return 0  # File exists and is valid
 }
 
+# Verify optional SHA-256 against scripts/model_weights.sha256 if pinned
+verify_sha256_if_pinned() {
+    local file="$1"
+    local manifest="${SCRIPT_DIR}/model_weights.sha256"
+    [ -f "$manifest" ] || return 0
+    local rel="${file#${PROJECT_ROOT}/}"
+    local expected
+    expected=$(awk -v p="$rel" '$2 == p {print $1; exit}' "$manifest" 2>/dev/null || true)
+    if [ -n "$expected" ]; then
+        local actual=""
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$file" | awk '{print $1}')
+        elif command -v shasum >/dev/null 2>&1; then
+            actual=$(shasum -a 256 "$file" | awk '{print $1}')
+        fi
+        if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+            log_error "SHA-256 mismatch for $rel (expected $expected, got $actual)"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # Download a file with optional progress bar and validation
 download_file() {
     local url="$1"
@@ -140,6 +163,10 @@ download_file() {
         local downloaded_size=$(get_file_size "$tmp_file")
         if [ "$downloaded_size" -ge "$min_size" ]; then
             mv "$tmp_file" "$target"
+            if ! verify_sha256_if_pinned "$target"; then
+                rm -f "$target"
+                return 1
+            fi
             log_info "    → $(basename "$target") ($(format_size "$downloaded_size"))"
             return 0
         else
@@ -374,8 +401,8 @@ download_deepface() {
             success_count=$((success_count + 1))
         fi
 
-        # Dlib (BZ2 format)
-        if download_file "http://dlib.net/files/dlib_face_recognition_resnet_model_v1.dat.bz2" \
+        # Dlib (BZ2 format, HTTPS)
+        if download_file "https://dlib.net/files/dlib_face_recognition_resnet_model_v1.dat.bz2" \
                 "$tmp_dir/dlib_face_recognition_resnet_model_v1.dat.bz2" "true"; then
             if extract_bz2 "$tmp_dir/dlib_face_recognition_resnet_model_v1.dat.bz2" "$DEEPFACE_TARGET" \
                     "dlib_face_recognition_resnet_model_v1.dat"; then

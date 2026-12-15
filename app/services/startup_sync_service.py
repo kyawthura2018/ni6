@@ -12,6 +12,7 @@ This replaces RethinkDB changefeeds with a simpler HTTP-based approach:
 """
 
 import asyncio
+import json
 import threading
 from typing import Dict, Any, Tuple, List
 import httpx
@@ -123,18 +124,24 @@ class StartupSyncService:
         jobs_count = 0
         otps_count = 0
 
-        # Create signature headers
-        headers = InternalSignature.create_signature_headers(
-            self.server_private_key,
-            self.server_public_key
-        )
-
         # Request jobs meant for this instance
         try:
+            sync_payload_bytes = json.dumps(
+                {"instance_public_key": self.instance_public_key},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            jobs_headers = InternalSignature.create_signature_headers(
+                self.server_private_key,
+                self.server_public_key,
+                method="POST",
+                path="/api/internal/sync/jobs",
+                body_bytes=sync_payload_bytes,
+            )
+            jobs_headers["Content-Type"] = "application/json"
             response = await client.post(
                 f"{peer_url}/api/internal/sync/jobs",
-                json={"instance_public_key": self.instance_public_key},
-                headers=headers,
+                content=sync_payload_bytes,
+                headers=jobs_headers,
                 timeout=instance_config.request_timeout
             )
             if response.status_code == 200:
@@ -152,9 +159,16 @@ class StartupSyncService:
 
         # Request OTPs
         try:
+            otps_headers = InternalSignature.create_signature_headers(
+                self.server_private_key,
+                self.server_public_key,
+                method="GET",
+                path="/api/internal/sync/otps",
+                body_bytes=b"",
+            )
             response = await client.get(
                 f"{peer_url}/api/internal/sync/otps",
-                headers=headers,
+                headers=otps_headers,
                 timeout=instance_config.request_timeout
             )
             if response.status_code == 200:

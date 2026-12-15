@@ -57,11 +57,29 @@ class UserDeletionService:
         # Step 1: Validate message format and timestamp
         self._validate_message(message)
 
-        # Step 2: Look up user with provided public key (signature is checked by presence)
-        # Note: For now we trust the client-provided public key since ECDSA recovery
-        # between PointyCastle (Flutter) and Python ecdsa library has compatibility issues.
-        # The user must know their private key to generate a valid request.
-        logger.info(f"Looking up user for public key: {public_key[:16]}...")
+        # Step 2: Verify ECDSA signature and guard against replay
+        from app.core.key.ecdsa_recovery import ECDSARecovery, signature_replay_guard
+
+        if not ECDSARecovery.verify_signature(
+            message=message,
+            r=signature_r,
+            s=signature_s,
+            public_key=public_key
+        ):
+            logger.warning(f"Signature verification failed for deletion request: {public_key[:16]}...")
+            raise ValueError("Invalid signature")
+
+        if not signature_replay_guard.check_and_record(
+            public_key=public_key,
+            message=message,
+            r=signature_r,
+            s=signature_s,
+            ttl_seconds=360,
+        ):
+            logger.warning(f"Replayed deletion request rejected: {public_key[:16]}...")
+            raise ValueError("Invalid or replayed signature")
+
+        logger.info(f"Verified deletion signature for public key: {public_key[:16]}...")
 
         # Step 3: Find user with matching public key
         user_key = self.user_key_repo.get_key_by_public_key(public_key)

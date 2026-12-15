@@ -1,4 +1,4 @@
-from typing import Dict, Tuple, Optional
+from typing import Any, Dict, Tuple, Optional
 from datetime import datetime, timezone
 from app.repositories.otp_repository import OTPRepository
 from app.core.logger import get_logger
@@ -71,69 +71,71 @@ class SelfieValidationService:
             self.logger.error(f"Error during OTP extraction: {str(e)}")
             return False, None, f"OTP extraction error: {str(e)}", DocumentErrorCode.PROCESSING_ERROR
 
+    def validate_and_consume_otp_against_database(
+        self,
+        extracted_otp: str,
+        public_key: str
+    ) -> Tuple[bool, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Atomically validate and consume an OTP for ``public_key`` (single-use + attempt limits).
+        """
+        try:
+            ok, reason, otp_record = self.otp_repository.consume_otp_for_public_key(
+                public_key=public_key,
+                otp_code=extracted_otp,
+            )
+            if ok:
+                self.logger.debug(f"OTP validation passed for public_key: {public_key[:16]}...")
+                return True, None, None, otp_record
+
+            error_map = {
+                "OTP_NOT_FOUND": (
+                    "OTP validation failed - no OTP found for this public key",
+                    DocumentErrorCode.SELFIE_OTP_NOT_FOUND,
+                ),
+                "OTP_ALREADY_VERIFIED": (
+                    "OTP validation failed - OTP already verified",
+                    DocumentErrorCode.SELFIE_OTP_ALREADY_VERIFIED,
+                ),
+                "OTP_EXPIRED": (
+                    "OTP validation failed - OTP expired",
+                    DocumentErrorCode.SELFIE_OTP_EXPIRED,
+                ),
+                "OTP_MAX_ATTEMPTS": (
+                    "OTP validation failed - maximum attempts exceeded",
+                    DocumentErrorCode.SELFIE_OTP_EXPIRED,
+                ),
+                "OTP_INCORRECT": (
+                    "OTP validation failed - incorrect OTP",
+                    DocumentErrorCode.SELFIE_OTP_INCORRECT,
+                ),
+            }
+            msg, code = error_map.get(
+                reason or "",
+                ("OTP validation failed", DocumentErrorCode.SELFIE_OTP_INCORRECT),
+            )
+            self.logger.error(f"OTP validation failed ({reason}) for public_key: {public_key[:16]}...")
+            return False, msg, code, None
+
+        except Exception as e:
+            self.logger.error(f"Error during OTP database validation: {str(e)}")
+            return False, "OTP validation error", DocumentErrorCode.PROCESSING_ERROR, None
+
     def validate_otp_against_database(
         self,
         extracted_otp: str,
         public_key: str
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """
-        Validate extracted OTP against database.
+        Validate extracted OTP against database record for a public key.
 
-        Performs 4 mandatory checks:
-        1. OTP exists in database for public key
-        2. OTP matches extracted value
-        3. OTP not expired
-        4. OTP not already verified
-
-        Args:
-            extracted_otp: OTP extracted from selfie
-            public_key: User's public key
-
-        Returns:
-            Tuple of (success, error_message, error_code)
+        Performs atomic single-use validation with attempt tracking.
         """
-        try:
-            # Check 1: OTP exists in database for public key
-            otp_record = self.otp_repository.get_otp_by_public_key(public_key)
-
-            if not otp_record:
-                self.logger.error(
-                    f"OTP validation failed - no OTP found for public key: {public_key[:16]}..."
-                )
-                return False, "OTP validation failed - no OTP found for this public key", DocumentErrorCode.SELFIE_OTP_NOT_FOUND
-
-            expected_otp = otp_record['random_number']
-
-            # Check 2: OTP matches
-            if extracted_otp != expected_otp:
-                self.logger.error(
-                    f"OTP validation failed - mismatch: expected {expected_otp}, got {extracted_otp}"
-                )
-                return False, "OTP validation failed - incorrect OTP", DocumentErrorCode.SELFIE_OTP_INCORRECT
-
-            # Check 3: Not expired (use UTC for comparison)
-            if otp_record.get('expires_at'):
-                expires_at = otp_record['expires_at']
-                now_utc = datetime.now(timezone.utc)
-                # If expires_at is naive, assume it's UTC
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-                if now_utc > expires_at:
-                    self.logger.error(f"OTP validation failed - expired at {expires_at} (now: {now_utc})")
-                    return False, "OTP validation failed - OTP expired", DocumentErrorCode.SELFIE_OTP_EXPIRED
-
-            # Check 4: Not already used
-            if otp_record.get('is_verified'):
-                self.logger.error("OTP validation failed - OTP already used")
-                return False, "OTP validation failed - OTP already verified", DocumentErrorCode.SELFIE_OTP_ALREADY_VERIFIED
-
-            # All checks passed
-            self.logger.debug(f"✅ OTP validation passed: {extracted_otp} (public_key: {public_key[:16]}...)")
-            return True, None, None
-
-        except Exception as e:
-            self.logger.error(f"Error during OTP database validation: {str(e)}")
-            return False, f"OTP validation error: {str(e)}", DocumentErrorCode.PROCESSING_ERROR
+        ok, err, err_code, _ = self.validate_and_consume_otp_against_database(
+            extracted_otp=extracted_otp,
+            public_key=public_key,
+        )
+        return ok, err, err_code
 
     def validate_otp(
         self,
@@ -172,8 +174,8 @@ class SelfieValidationService:
 
             # Step 2: Verify OTP matches (redundant since we looked up by code, but for safety)
             expected_otp = otp_record.get('random_number')
-            if extracted_otp != expected_otp:
-                self.logger.error(f"OTP validation failed - mismatch: expected {expected_otp}, got {extracted_otp}")
+            if not extracted_otp or extracted_otp != expected_otp:
+                self.logger.error("OTP validation failed - code mismatch")
                 return False, "OTP validation failed - incorrect OTP", None, DocumentErrorCode.SELFIE_OTP_INCORRECT
 
             # Step 3: Check not expired

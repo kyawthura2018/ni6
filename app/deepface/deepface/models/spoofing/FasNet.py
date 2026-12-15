@@ -58,7 +58,7 @@ class Fasnet:
         second_model = FasNetBackbone.MiniFASNetV1SE(conv6_kernel=(5, 5)).to(device)
 
         # load model weight for first model
-        state_dict = torch.load(first_model_weight_file, map_location=device)
+        state_dict = torch.load(first_model_weight_file, map_location=device, weights_only=True)
         keys = iter(state_dict)
         first_layer_name = keys.__next__()
 
@@ -74,7 +74,7 @@ class Fasnet:
             first_model.load_state_dict(state_dict)
 
         # load model weight for second model
-        state_dict = torch.load(second_model_weight_file, map_location=device)
+        state_dict = torch.load(second_model_weight_file, map_location=device, weights_only=True)
         keys = iter(state_dict)
         first_layer_name = keys.__next__()
 

@@ -24,8 +24,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONPATH=$PYTHONPATH:/usr/local/lib/python3.12/site-packages \
     HIP_VISIBLE_DEVICES=0 \
     ROC_ENABLE_PRE_VEGA=0 \
-    MIOPEN_USER_DB_PATH=/root/.config/miopen \
-    MIOPEN_CACHE_DIR=/root/.cache/miopen \
+    MIOPEN_USER_DB_PATH=/app/.cache/miopen/db \
+    MIOPEN_CACHE_DIR=/app/.cache/miopen/cache \
     MIOPEN_FIND_MODE=NORMAL \
     PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
     DOCTR_CACHE_DIR=/app/app/models/doctr \
@@ -74,5 +74,7 @@ COPY app/models/finbert/ /app/app/models/finbert/
 COPY app/models/mediapipe/ /app/app/models/mediapipe/
 COPY app/models/doctr/ /app/app/models/doctr/
 
-# Create runtime directories and MIOpen cache
-RUN mkdir -p /app/logs /app/temp /var/run/mysqld /root/.config/miopen /root/.cache/miopen
+# Create non-root runtime user, runtime directories, and MIOpen cache
+RUN id -u appuser >/dev/null 2>&1 || useradd -u 10001 -m -s /usr/sbin/nologin appuser && \
+    mkdir -p /app/logs /app/temp /var/run/mysqld /app/.cache/miopen/db /app/.cache/miopen/cache && \
+    chown -R appuser:appuser /app/logs /app/temp /app/.cache/miopen

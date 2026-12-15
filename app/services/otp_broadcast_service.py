@@ -5,6 +5,7 @@ Broadcasts OTP events to peer instances via HTTP.
 """
 
 import asyncio
+import json
 from typing import Dict, Any
 import httpx
 
@@ -29,7 +30,7 @@ class OTPBroadcastService:
 
     async def broadcast_otp_created(self, otp_data: Dict[str, Any]) -> None:
         """Broadcast new OTP to all peer instances."""
-        self.logger.info(f"📤 Broadcasting OTP created: public_key={otp_data.get('public_key', '')[:16]}..., random_number={otp_data.get('random_number')}")
+        self.logger.info(f"📤 Broadcasting OTP created: public_key={otp_data.get('public_key', '')[:16]}...")
         await self._broadcast_event({
             "event_type": "create",
             "instance_id": self.instance_id,
@@ -84,16 +85,21 @@ class OTPBroadcastService:
         """Send event to single peer."""
         try:
             json_event = serialize_datetime_dict(event)
+            body_bytes = json.dumps(json_event, separators=(",", ":")).encode("utf-8")
             self.logger.info(f"🔌 Broadcasting to {peer_url}: event_type={event.get('event_type')}")
 
             headers = InternalSignature.create_signature_headers(
                 self.server_private_key,
-                self.server_public_key
+                self.server_public_key,
+                method="POST",
+                path="/api/internal/otp/sync",
+                body_bytes=body_bytes,
             )
+            headers["Content-Type"] = "application/json"
 
             response = await client.post(
                 f"{peer_url}/api/internal/otp/sync",
-                json=json_event,
+                content=body_bytes,
                 timeout=5.0,
                 headers=headers
             )

@@ -46,6 +46,12 @@ def download_weights_if_necessary(
         logger.debug(f"{file_name} is already available at {target_file}")
         return target_file
 
+    if os.getenv("ALLOW_RUNTIME_WEIGHT_DOWNLOAD", "false").lower() != "true":
+        raise ValueError(
+            f"Model weight {file_name} not found at {target_file} and runtime downloads "
+            f"are disabled (set ALLOW_RUNTIME_WEIGHT_DOWNLOAD=true to enable)."
+        )
+
     if compress_type is not None and compress_type not in ALLOWED_COMPRESS_TYPES:
         raise UnimplementedError(f"unimplemented compress type - {compress_type}")
 
@@ -63,10 +69,15 @@ def download_weights_if_necessary(
             f"Consider downloading it manually to {target_file}."
         ) from err
 
-    # uncompress downloaded file
+    # uncompress downloaded file safely (Zip-Slip protection)
+    weights_dir = os.path.realpath(os.path.join(home, ".deepface/weights"))
     if compress_type == "zip":
         with zipfile.ZipFile(f"{target_file}.zip", "r") as zip_ref:
-            zip_ref.extractall(os.path.join(home, ".deepface/weights"))
+            for member in zip_ref.infolist():
+                dest_path = os.path.realpath(os.path.join(weights_dir, member.filename))
+                if not dest_path.startswith(weights_dir + os.sep) and dest_path != weights_dir:
+                    raise ValueError(f"Unsafe zip member path blocked: {member.filename}")
+            zip_ref.extractall(weights_dir)
             logger.info(f"{target_file}.zip unzipped")
     elif compress_type == "bz2":
         bz2file = bz2.BZ2File(f"{target_file}.bz2")

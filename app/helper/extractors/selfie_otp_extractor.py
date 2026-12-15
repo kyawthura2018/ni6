@@ -42,31 +42,18 @@ class SelfieOTPExtractor:
             # Step 1: Extract OTP number using enhanced OCR with confidence
             text_blocks = await self.text_extractor.extract_text_with_geometry(content, is_pdf=is_pdf)
             text = " ".join([block.get('text', '') for block in text_blocks])
-            self.logger.info(f"OCR extracted text: '{text}' ({len(text)} chars)")
+            self.logger.info(f"OCR extracted {len(text_blocks)} text blocks ({len(text)} chars)")
             otp_result = self._extract_otp_with_confidence(text, text_blocks)
-            self.logger.debug(f"OCR OTP result: {otp_result}")
 
             if otp_result['otp']:
                 selfie_data.otp_number = otp_result['otp']
                 selfie_data.otp_detected = True
                 selfie_data.otp_length = len(otp_result['otp'])
                 selfie_data.confidence_scores['otp_number'] = otp_result['confidence']
-                self.logger.debug(f"OTP found in image: {otp_result['otp']} (confidence: {otp_result['confidence']}%)")
+                self.logger.debug(f"OTP found in image (confidence: {otp_result['confidence']}%)")
             else:
-                # Fallback: Try extracting OTP from filename
-                self.logger.info(f"No OTP found in image. Checking filename: {filename}")
-                if filename:
-                    otp_from_filename = self._extract_otp_from_filename(filename)
-                    if otp_from_filename:
-                        selfie_data.otp_number = otp_from_filename
-                        selfie_data.otp_detected = True
-                        selfie_data.otp_length = len(otp_from_filename)
-                        selfie_data.confidence_scores['otp_number'] = 100.0  # Filename is 100% accurate
-                        self.logger.debug(f"✅ OTP extracted from filename: {otp_from_filename}")
-                    else:
-                        self.logger.warning(f"No OTP found in filename: {filename}")
-                else:
-                    self.logger.warning("No filename provided for OTP fallback extraction")
+                # Security: Never trust filename as an OTP source (trivial client-controlled bypass)
+                self.logger.warning("No OTP found in image via OCR")
 
             # Step 2: Extract face analysis (age, gender, anti-spoofing) - no embeddings needed
             face_analysis = await self._analyze_face_with_deepface_anti_spoofing(content)
@@ -527,22 +514,16 @@ class SelfieOTPExtractor:
             # Extract OTP using OCR
             text_blocks = await self.text_extractor.extract_text_with_geometry(content, is_pdf=False)
             text = " ".join([block.get('text', '') for block in text_blocks])
-            self.logger.info(f"Quick OCR extracted text: '{text}' ({len(text)} chars)")
+            self.logger.info(f"Quick OCR extracted {len(text_blocks)} text blocks ({len(text)} chars)")
 
             otp_result = self._extract_otp_with_confidence(text, text_blocks)
 
             if otp_result['otp']:
-                self.logger.debug(f"✅ Quick OTP extraction found: {otp_result['otp']} (confidence: {otp_result['confidence']}%)")
+                self.logger.debug(f"Quick OTP extraction found (confidence: {otp_result['confidence']}%)")
                 return {'otp': otp_result['otp'], 'confidence': otp_result['confidence']}
 
-            # Fallback: check filename
-            if filename:
-                otp_from_filename = self._extract_otp_from_filename(filename)
-                if otp_from_filename:
-                    self.logger.debug(f"✅ Quick OTP extraction from filename: {otp_from_filename}")
-                    return {'otp': otp_from_filename, 'confidence': 100.0}
-
-            self.logger.warning("Quick OTP extraction: No OTP found in image or filename")
+            # Security: Do not fall back to client-supplied filename for OTP extraction
+            self.logger.warning("Quick OTP extraction: No OTP found in image")
             return {'otp': None, 'confidence': 0.0}
 
         except Exception as e:

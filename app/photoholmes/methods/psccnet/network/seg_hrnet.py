@@ -529,7 +529,7 @@ class HighResolutionNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
         if os.path.isfile(pretrained):
-            pretrained_dict = torch.load(pretrained, map_location=device)
+            pretrained_dict = torch.load(pretrained, map_location=device, weights_only=True)
             print("=> loading HRNet pretrained model {}".format(pretrained))
             model_dict = self.state_dict()
             pretrained_dict_used = {}
