@@ -812,3 +812,16 @@ class ComprehensivePhotoHolmesService:
         else:
             # Return a generic result with 0.0 score for unknown methods
             return type('DefaultResult', (), {'max_probability': 0.0})()
+
+
+def get_comprehensive_photoholmes_service() -> ComprehensivePhotoHolmesService:
+    """Return the singleton ComprehensivePhotoHolmesService instance."""
+    return ComprehensivePhotoHolmesService()
+
+
+async def run_all_methods(image_bytes: bytes, document_type: str = None) -> PhotoHolmesResults:
+    """Delegate module-level calls to the ComprehensivePhotoHolmesService singleton."""
+    return await ComprehensivePhotoHolmesService().run_all_methods(
+        image_bytes=image_bytes,
+        document_type=document_type,
+    )

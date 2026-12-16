@@ -87,6 +87,14 @@ class QwenBankStatementExtractor:
         "closing_balance"
     ]
 
+    _GENERIC_BANK_WORDS = {
+        "bank", "banking", "public", "company", "limited", "ltd", "plc", "inc",
+        "corp", "corporation", "co", "the", "of", "and", "national", "commercial",
+        "group", "holdings", "branch", "online", "financial", "services",
+        "thai", "thailand", "singapore", "india", "indian", "myanmar", "malaysia",
+        "international", "global",
+    }
+
     def __init__(self):
         """Initialize the Qwen3-VL extractor."""
         self.llm_service = LLMService()
@@ -286,24 +294,39 @@ class QwenBankStatementExtractor:
         bank_name = extracted_data.get("bank_name", {}).get("value")
         bank_country = extracted_data.get("bank_country", {}).get("value")
 
+        bank_info = None
         if bank_name and bank_country:
             logger.info(f"Looking up SWIFT code for bank={bank_name}, country={bank_country}")
-
-            # Try to look up SWIFT code from database using only bank_name and bank_country
             bank_info = self.bank_lookup.lookup_by_name(
                 bank_name=bank_name,
                 country=bank_country
             )
 
-            if bank_info and bank_info.swift_code:
-                extracted_data["swift_code"] = {
-                    "value": bank_info.swift_code,
-                    "confidence": 1.0,  # Database lookup is authoritative
-                    "source": "database"
-                }
-                logger.info(f"Found SWIFT code from database: {bank_info.swift_code}")
-            else:
-                logger.debug(f"No SWIFT code found in database for {bank_name}/{bank_country}")
+        if bank_name and await self._is_ungrounded_bank_name(
+            image_bytes,
+            bank_name,
+            bank_abbrev=(bank_info.abbreviation if bank_info else None),
+        ):
+            logger.warning(
+                f"Rejected ungrounded bank_name '{bank_name}' (absent from page OCR text outside emails/URLs)"
+            )
+            extracted_data["bank_name"] = {
+                "value": None,
+                "confidence": 0.0,
+                "source": "vision_llm_filtered",
+            }
+            bank_name = None
+            bank_info = None
+
+        if bank_info and bank_info.swift_code:
+            extracted_data["swift_code"] = {
+                "value": bank_info.swift_code,
+                "confidence": 1.0,  # Database lookup is authoritative
+                "source": "database"
+            }
+            logger.info(f"Found SWIFT code from database: {bank_info.swift_code}")
+        elif bank_name and bank_country:
+            logger.debug(f"No SWIFT code found in database for {bank_name}/{bank_country}")
 
         # Compute confidence scores from extracted data
         confidence_data = self._compute_confidence_scores(extracted_data)
@@ -315,6 +338,61 @@ class QwenBankStatementExtractor:
         )
 
         return extracted_data, confidence_data
+
+    async def _is_ungrounded_bank_name(
+        self,
+        image_bytes: bytes,
+        bank_name: Optional[str],
+        bank_abbrev: Optional[str] = None,
+    ) -> bool:
+        """
+        Return True when an upright, crisp, OCR-legible statement page (>= 60 non-email OCR words)
+        contains zero trace of the extracted bank's brand tokens outside email addresses/URLs
+        (e.g., when VLM inferred bank_name from a support email domain like '@krungthai.com'
+        on a statement whose bank logo and legal name were erased).
+        """
+        if not bank_name or not image_bytes or len(image_bytes) < 500:
+            return False
+        try:
+            if self._detect_upright_retry_bytes(image_bytes) is not None:
+                return False
+            raw_tokens = re.findall(r"[a-z0-9]+", bank_name.lower())
+            if bank_abbrev:
+                raw_tokens.extend(re.findall(r"[a-z0-9]+", bank_abbrev.lower()))
+            tokens = []
+            for t in raw_tokens:
+                if len(t) >= 3 and t not in self._GENERIC_BANK_WORDS and t not in tokens:
+                    tokens.append(t)
+            if not tokens:
+                return False
+
+            from rapidfuzz import fuzz
+            from app.helper.doctr.document_text_extractor import DocumentTextExtractor
+
+            ocr_text = await DocumentTextExtractor.extract_text(image_bytes, is_pdf=False, max_pages=1)
+            if not ocr_text:
+                return False
+            cleaned = re.sub(r"\S*@\S+", " ", ocr_text.lower())
+            cleaned = re.sub(r"(?:https?://|www\.)\S+", " ", cleaned)
+            cleaned = re.sub(r"\b[\w.\-]+\.(?:com|co\.[a-z]{2}|net|org)\b", " ", cleaned)
+            words = cleaned.split()
+            if len(words) < 60:
+                return False
+
+            collapsed = re.sub(r"[^a-z0-9]", "", cleaned)
+            for tok in tokens:
+                probes = {tok}
+                if len(tok) >= 5:
+                    probes.add(tok[:5])
+                if any(p in cleaned or p in collapsed for p in probes):
+                    return False
+                if len(tok) >= 4 and fuzz.partial_ratio(tok, cleaned) >= 82:
+                    return False
+
+            return True
+        except Exception as exc:
+            logger.debug(f"Skipping OCR bank_name grounding check: {exc}")
+            return False
 
     def _build_system_prompt(self) -> str:
         """

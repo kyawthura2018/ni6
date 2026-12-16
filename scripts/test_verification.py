@@ -288,7 +288,7 @@ class PassportTester:
         from app.repositories.user_identity_repository import UserIdentityRepository
         from app.repositories.face_biometrics_repository import FaceBiometricsRepository
         from app.core.db.database import get_db_connection_context
-        from ecdsa import SigningKey, SECP256k1
+        from app.core.key.secp256k1 import KeyPair
         import fcntl
         import uuid
 
@@ -341,8 +341,16 @@ class PassportTester:
                     with get_db_connection_context() as conn:
                         with conn.cursor() as cursor:
                             cursor.execute(
-                                "SELECT user_identity_id FROM user_keys WHERE mobile_number = %s AND country_code = %s",
-                                ("+9999999999", "TST")
+                                """
+                                SELECT DISTINCT uk.user_identity_id
+                                FROM user_keys uk
+                                LEFT JOIN face_biometrics fb ON fb.user_identity_id = uk.user_identity_id
+                                LEFT JOIN user_identity_index uii ON uii.id = uk.user_identity_id
+                                WHERE uk.mobile_number = %s
+                                  AND uk.country_code = %s
+                                  AND (fb.user_identity_id IS NOT NULL OR uii.created_at < DATE_SUB(NOW(), INTERVAL 15 MINUTE))
+                                """,
+                                ("+9999999999", "TST"),
                             )
                             stale_ids = [row[0] for row in (cursor.fetchall() or []) if row and row[0]]
                             for stale_id in stale_ids:
@@ -359,9 +367,7 @@ class PassportTester:
             test_id = passport_path.stem[:20]
 
             user_identity_id = str(uuid.uuid4())
-            private_key = SigningKey.generate(curve=SECP256k1)
-            public_key = private_key.get_verifying_key()
-            pub_key_hex = public_key.to_string().hex()
+            _, pub_key_hex = KeyPair.generate_ephemeral_secp256k1_keys()
 
             mobile_number = "+9999999999"
             country_code = "TST"

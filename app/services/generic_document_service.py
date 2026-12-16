@@ -185,8 +185,10 @@ class GenericDocumentService:
             photoholmes_svc = self.photoholmes_service
             if photoholmes_svc is None and not verification_settings.skip_photoholmes:
                 try:
-                    from app.services import comprehensive_photoholmes_service
-                    photoholmes_svc = comprehensive_photoholmes_service
+                    from app.services.comprehensive_photoholmes_service import (
+                        get_comprehensive_photoholmes_service,
+                    )
+                    photoholmes_svc = get_comprehensive_photoholmes_service()
                 except Exception as ph_err:
                     raise RuntimeError(f"PhotoHolmes service unavailable: {ph_err}") from ph_err
 

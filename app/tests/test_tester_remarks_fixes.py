@@ -420,3 +420,56 @@ async def test_selfie_and_face_matching_regressions():
                 await svc.extract_face_embedding((TEST_DATA / rel).read_bytes(), "pk", "u", "selfie")
     finally:
         verification_settings.skip_photoholmes = orig_skip
+
+
+def test_photoholmes_submodule_shadowing_safe():
+    import app.services as services_pkg
+    import app.services.comprehensive_photoholmes_service as ph_mod
+
+    assert hasattr(ph_mod, "run_all_methods")
+    assert callable(ph_mod.get_comprehensive_photoholmes_service)
+    # Even after submodule import shadows package attribute, run_all_methods remains callable
+    assert hasattr(services_pkg.comprehensive_photoholmes_service, "run_all_methods")
+
+
+def test_user_identity_encrypted_json_envelope(monkeypatch):
+    import base64
+    import json
+    from app.repositories.user_identity_repository import UserIdentityRepository
+
+    seed_b64 = base64.b64encode(b"ni6-test-seed-material-32-bytes!").decode("ascii")
+    monkeypatch.setenv("SEED", seed_b64)
+
+    payload = {"result": "PASS", "overall_risk_score": 30.0}
+    encrypted = UserIdentityRepository._encrypt_json_at_rest(payload)
+    envelope = json.loads(encrypted)
+    assert isinstance(envelope, dict)
+    assert envelope["ciphertext"].startswith("nacl_v2:")
+    assert UserIdentityRepository._decrypt_json_at_rest(encrypted) == payload
+
+
+@pytest.mark.asyncio
+async def test_ungrounded_bank_name_ocr_guard():
+    import fitz
+
+    ext = QwenBankStatementExtractor.__new__(QwenBankStatementExtractor)
+
+    def _render_pdf_page1(rel: str) -> bytes:
+        doc = fitz.open(stream=(TEST_DATA / rel).read_bytes(), filetype="pdf")
+        try:
+            rect = doc[0].rect
+            zoom = min(2.0, 4096.0 / max(float(rect.width), float(rect.height), 1.0))
+            return doc[0].get_pixmap(matrix=fitz.Matrix(zoom, zoom)).tobytes("jpeg")
+        finally:
+            doc.close()
+
+    assert await ext._is_ungrounded_bank_name(_render_pdf_page1("user_078/bankstatement.pdf"), "Krungthai Bank") is True
+    assert await ext._is_ungrounded_bank_name(_render_pdf_page1("user_061/bankstatement.pdf"), "Krungthai") is False
+    assert (
+        await ext._is_ungrounded_bank_name(
+            _render_pdf_page1("user_0136/bankstatement.pdf"),
+            "Krung Bank Public Company Limited",
+            bank_abbrev="KTB",
+        )
+        is False
+    )

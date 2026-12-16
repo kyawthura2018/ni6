@@ -1253,8 +1253,10 @@ class SequentialBankStatementService(DocumentProcessorBase):
             # Step 1c: Run PhotoHolmes forgery detection when enabled (fail closed on error or forgery)
             if not skip_photoholmes:
                 try:
-                    from app.services import comprehensive_photoholmes_service
-                    ph_res = await comprehensive_photoholmes_service.run_all_methods(
+                    from app.services.comprehensive_photoholmes_service import (
+                        get_comprehensive_photoholmes_service,
+                    )
+                    ph_res = await get_comprehensive_photoholmes_service().run_all_methods(
                         image_bytes=image_bytes,
                         document_type="bank_statement",
                     )

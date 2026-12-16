@@ -30,6 +30,28 @@ class UserIdentityRepository(BaseRepository):
         from app.core.key_injection.key_injection_manager import key_injection_manager
         return key_injection_manager.decrypt_data(value)
 
+    @classmethod
+    def _encrypt_json_at_rest(cls, value: Optional[Dict[str, Any]]) -> Optional[str]:
+        if value is None:
+            return None
+        ciphertext = cls._encrypt_at_rest(dumps_datetime(value))
+        return json.dumps({"ciphertext": ciphertext})
+
+    @classmethod
+    def _decrypt_json_at_rest(cls, value: Any) -> Optional[Dict[str, Any]]:
+        if value is None:
+            return None
+        parsed = value
+        if isinstance(value, str):
+            if value.startswith(("nacl_v2:", "nacl_v1:")):
+                return json.loads(cls._decrypt_at_rest(value))
+            parsed = json.loads(value)
+        if isinstance(parsed, str) and parsed.startswith(("nacl_v2:", "nacl_v1:")):
+            return json.loads(cls._decrypt_at_rest(parsed))
+        if isinstance(parsed, dict) and set(parsed.keys()) == {"ciphertext"} and isinstance(parsed["ciphertext"], str):
+            return json.loads(cls._decrypt_at_rest(parsed["ciphertext"]))
+        return parsed if isinstance(parsed, dict) else None
+
     def create_empty_identity(self) -> Optional[str]:
         """
         Create an empty user identity record with just a UUID.
@@ -328,7 +350,7 @@ class UserIdentityRepository(BaseRepository):
         """
 
         try:
-            encrypted_wc = self._encrypt_at_rest(dumps_datetime(worldcheck_result))
+            encrypted_wc = self._encrypt_json_at_rest(worldcheck_result)
             with get_db_connection_context() as conn:
                 with conn.cursor() as cursor:
                     cursor.execute(query, (encrypted_wc, user_identity_id))
@@ -363,7 +385,7 @@ class UserIdentityRepository(BaseRepository):
         """
 
         try:
-            encrypted_osint = self._encrypt_at_rest(dumps_datetime(osint_result))
+            encrypted_osint = self._encrypt_json_at_rest(osint_result)
             with get_db_connection_context() as conn:
                 with conn.cursor() as cursor:
                     cursor.execute(query, (encrypted_osint, user_identity_id))
